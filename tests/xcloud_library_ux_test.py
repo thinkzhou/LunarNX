@@ -118,7 +118,7 @@ def main() -> None:
     rebuild_body = method_body(
         main_source,
         "void MainActivity::rebuildCloudList()",
-        "void MainActivity::refreshCloudTitles")
+        "void MainActivity::cancelCloudMetadata")
     safe_replace_body = method_body(
         main_source,
         "void MainActivity::prepareConsoleListForReplacement(",
@@ -187,6 +187,8 @@ def main() -> None:
             "cancelCloudMetadata();" in safe_replace_body and
             "cloud_cards_[i]->updateTitle" in main_source,
             "missing page metadata must be coalesced, cancellable and applied in place")
+    require("{&titles, &recent, &newly}" in rebuild_body,
+            "late launch IDs must be applied consistently to every category")
     require("FORTNITE" not in main_source, "do not inject test titles into the library")
     require('brls::getStr("lunarnx/main/cloud_grid_hint")' not in main_source and
             '"lunarnx/main/sort_by"' in main_source,
@@ -236,7 +238,7 @@ def main() -> None:
         ("void MainActivity::setListLoading",
          "void MainActivity::setFetchControlsEnabled"),
         ("void MainActivity::rebuildCloudList()",
-         "void MainActivity::refreshCloudTitles"),
+         "void MainActivity::cancelCloudMetadata"),
     ):
         body = method_body(main_source, signature, next_signature)
         require(body.find("PosterLoader::instance().beginBatch()") <

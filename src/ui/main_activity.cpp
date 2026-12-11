@@ -495,7 +495,7 @@ void MainActivity::refreshCurrentSource() {
                     if (ok && !used_cached_fallback) self->cloud_metadata_.clear();
                     if (self->stream_source_ != StreamSource::Cloud) return;
                     if (ok || restored_cache) {
-                        self->refreshCloudTitles();
+                        self->rebuildCloudList();
                         if (self->source_cloud_->isFocused() || self->refresh_btn_->isFocused()) {
                             self->focusCloudCard();
                         }
@@ -1023,8 +1023,7 @@ void MainActivity::selectCloudTab(CloudLibraryFilter filter) {
     cloud_first_view_ = false;
     cloud_page_ = {};
     cloud_slot_ = 0;
-    updateCloudToolbar();
-    refreshCloudTitles();
+    rebuildCloudList();
     focusCloudCard();
 }
 
@@ -1039,8 +1038,7 @@ void MainActivity::cycleCloudSort() {
     cloud_sort_ = nextCloudLibrarySort(cloud_sort_);
     cloud_page_ = {};
     cloud_slot_ = 0;
-    updateCloudToolbar();
-    refreshCloudTitles();
+    rebuildCloudList();
     focusCloudCard();
 }
 
@@ -1068,12 +1066,23 @@ void MainActivity::focusCloudCard() {
 
 void MainActivity::rebuildCloudList() {
     auto titles = ctrl_->getCloudTitles();
-    for (auto& title : titles) {
-        auto it = cloud_metadata_.find(title.product_id);
-        if (it != cloud_metadata_.end()) applyCloudMetadata(title, it->second);
+    if (titles.empty()) {
+        updateCloudToolbar();
+        const auto error = ctrl_->getCloudTitleFetchError();
+        setConsoleListMessage(error.empty()
+            ? brls::getStr("lunarnx/main/no_cloud_found") : error);
+        return;
     }
-    const auto recent = ctrl_->getRecentCloudTitles();
-    const auto newly = ctrl_->getNewCloudTitles();
+    auto recent = ctrl_->getRecentCloudTitles();
+    auto newly = ctrl_->getNewCloudTitles();
+    // Store-only entries can gain a launch ID on the first visit. Resolve the
+    // same identity in the category lists before matching them to the catalog.
+    for (auto* list : {&titles, &recent, &newly}) {
+        for (auto& title : *list) {
+            const auto it = cloud_metadata_.find(title.product_id);
+            if (it != cloud_metadata_.end()) applyCloudMetadata(title, it->second);
+        }
+    }
     auto build = [&] {
         return buildCloudLibraryViewModel(titles, recent, newly, cloud_search_query_,
                                           cloud_filter_, cloud_sort_);
@@ -1085,12 +1094,12 @@ void MainActivity::rebuildCloudList() {
         cloud_model_ = build();
     }
     cloud_first_view_ = false;
+    updateCloudToolbar();
     renderCloudPage();
 }
 
 void MainActivity::renderCloudPage() {
     cloud_page_ = cloudPageFor(cloud_model_.items.size(), cloud_page_.index);
-    updateCloudToolbar();
     const bool searching = !cloud_search_query_.empty();
     const auto heading = brls::getStr(searching
         ? "lunarnx/main/search_results" : "lunarnx/common/xbox_cloud_gaming");
@@ -1158,8 +1167,8 @@ void MainActivity::cancelCloudMetadata() {
 
 void MainActivity::requestCloudMetadata() {
     // Single flight: a cancelled job's completion picks up only the latest page.
-    if (resume_cloud_posters_ || cloud_metadata_busy_ || cloud_cards_.empty() || connecting_->load() ||
-        stream_source_ != StreamSource::Cloud || ctrl_->isMockMode() ||
+    if (resume_cloud_posters_ || cloud_metadata_busy_ || cloud_cards_.empty() ||
+        connecting_->load() || stream_source_ != StreamSource::Cloud || ctrl_->isMockMode() ||
         platform::networkWorkersShuttingDown()) return;
     std::vector<api::CloudTitle> missing;
     for (size_t i = cloud_page_.begin; i < cloud_page_.end; ++i) {
@@ -1207,17 +1216,6 @@ void MainActivity::requestCloudMetadata() {
     if (!started) cloud_metadata_busy_ = false;
 }
 
-void MainActivity::refreshCloudTitles() {
-    if (!console_list_) return;
-    if (ctrl_->getCloudTitles().empty()) {
-        setConsoleListMessage(ctrl_->getCloudTitleFetchError().empty()
-            ? brls::getStr("lunarnx/main/no_cloud_found")
-            : ctrl_->getCloudTitleFetchError());
-        return;
-    }
-    rebuildCloudList();
-}
-
 void MainActivity::setCloudQuery(std::string query) {
     if (cloud_search_query_.empty() && !query.empty()) {
         before_search_page_ = cloud_page_.index;
@@ -1232,7 +1230,7 @@ void MainActivity::setCloudQuery(std::string query) {
     }
     cloud_search_query_ = std::move(query);
     updateCloudSearchButtonLabel();
-    refreshCloudTitles();
+    rebuildCloudList();
     focusCloudCard();
 }
 

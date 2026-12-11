@@ -84,7 +84,6 @@ private:
     void startCloudTitleStream(const std::string& title_id, const std::string& title_name);
     void installStateCallback();
     void refreshConsoles();
-    void refreshCloudTitles();
     void rebuildCloudList();
     void prepareConsoleListForReplacement(brls::View* preferred_focus = nullptr);
     void setConsoleListMessage(const std::string& message);
