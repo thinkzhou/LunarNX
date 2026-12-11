@@ -189,7 +189,7 @@ static HttpResponse cancelledResponse(const char* method,
 
 static void apply_common_options(CURL* curl, const std::string& url, struct curl_slist* hlist,
                                  ResponseSink* body, std::map<std::string, std::string>* headers,
-                                 HttpClient::CancelCallback* cancel, char* error_buffer) {
+                                 HttpClient::CancelCallback* cancel, char* error_buffer, long timeout_ms) {
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
     curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, error_buffer);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
@@ -201,6 +201,8 @@ static void apply_common_options(CURL* curl, const std::string& url, struct curl
     constexpr long connect_timeout_seconds = timeout_seconds < 10L ? timeout_seconds : 10L;
     curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, static_cast<long>(LUNARNX_CURL_TIMEOUT_MS));
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, timeout_seconds);
+    if (timeout_ms > 0 && (LUNARNX_CURL_TIMEOUT_MS <= 0 || timeout_ms < LUNARNX_CURL_TIMEOUT_MS))
+        curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, timeout_ms);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, connect_timeout_seconds * 1000L);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, connect_timeout_seconds);
     // Abort if the transfer stalls (common on /v2/titles at ~1MB under bad routes).
@@ -294,7 +296,7 @@ HttpResponse HttpClient::getImpl(const std::string& url,
     curl_easy_reset(curl);
     lunar::diagnosticLog("http", "GET %s begin", diagnostic_url.c_str());
     ResponseSink sink{body_buf_, response_limit_};
-    apply_common_options(curl, url, hlist, &sink, &resp_headers_, &cancel, error_buffer);
+    apply_common_options(curl, url, hlist, &sink, &resp_headers_, &cancel, error_buffer, timeout_ms_);
 
     CURLcode res = curl_easy_perform(curl);
     const char* error_text = curl_error_text(res, error_buffer);
@@ -348,7 +350,7 @@ HttpResponse HttpClient::post(const std::string& url,
     curl_easy_reset(curl);
     lunar::diagnosticLog("http", "POST %s begin body_len=%zu", url.c_str(), body.size());
     ResponseSink sink{body_buf_, response_limit_};
-    apply_common_options(curl, url, hlist, &sink, &resp_headers_, &cancel, error_buffer);
+    apply_common_options(curl, url, hlist, &sink, &resp_headers_, &cancel, error_buffer, timeout_ms_);
     curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body.c_str());
     curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(body.size()));
 
@@ -403,7 +405,7 @@ HttpResponse HttpClient::del(const std::string& url,
     curl_easy_reset(curl);
     lunar::diagnosticLog("http", "DELETE %s begin", url.c_str());
     ResponseSink sink{body_buf_, response_limit_};
-    apply_common_options(curl, url, hlist, &sink, &resp_headers_, &cancel, error_buffer);
+    apply_common_options(curl, url, hlist, &sink, &resp_headers_, &cancel, error_buffer, timeout_ms_);
     curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, "DELETE");
 
     CURLcode res = curl_easy_perform(curl);

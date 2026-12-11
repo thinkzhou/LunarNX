@@ -7,6 +7,7 @@ import statistics
 import subprocess
 import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -37,13 +38,21 @@ class Catalog(BaseHTTPRequestHandler):
         self.wfile.write(body[:4096] if self.path == "/truncated" else body)
 
     def do_POST(self):
+        if self.path == "/stalled":
+            self.rfile.read(int(self.headers["Content-Length"]))
+            time.sleep(0.5)
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         ids = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["Products"]
         self.server.pages.append(ids)
         if not self.path.startswith("/v3/products?") or "Authorization" in self.headers:
             self.send_error(400)
             return
-        body = json.dumps({"Products": {sku: {"ProductTitle": "Game " + sku}
-                                       for sku in ids}}).encode()
+        body = json.dumps({"Products": {
+            sku: {"ProductTitle": "Game " + sku, "Image_Poster": {"URL": "//cdn.invalid/" + sku}}
+            for sku in ids}}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -64,9 +73,11 @@ def measure(binary, mode, expected_connections):
             server.shutdown()
             thread.join()
         if mode == "limits":
-            print("HTTP body limits and truncation tests passed")
+            print("HTTP body limits, truncation and POST deadline tests passed")
             return
         expected = [[f"SKU{12 * p + i}" for i in range(12)] for p in range(10)]
+        if mode == "restore":
+            expected = []
         if server.pages != expected or server.connections != expected_connections:
             raise AssertionError(f"{mode}: unexpected page batches or connection count")
         return float(ms)
@@ -82,6 +93,10 @@ def main():
                         "src/api/xbox_api_client.cpp", obj, "-lcurl", "-o", binary],
                        cwd=ROOT, check=True)
         measure(binary, "limits", None)
+        # Separate client processes and servers, sharing only the journal.
+        measure(binary, "persist", 1)
+        measure(binary, "restore", 0)
+        print("Cold to restarted client: 10 pages, 120 entries, product POSTs 10 -> 0")
         modes = [("fresh", 10), ("reuse", 1)]
         samples = {"fresh": [], "reuse": []}
         # Alternate order. Only counts and payloads gate the test, never elapsed time.

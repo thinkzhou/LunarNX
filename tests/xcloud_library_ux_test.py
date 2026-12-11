@@ -89,8 +89,15 @@ def main() -> None:
     require("fetchCloudTitles(true)" in main_source,
             "Refresh Library must remain an explicit live refresh")
 
-    recent_index = api_source.find("recent_raw = getRecentCloudTitles")
-    new_index = api_source.find("auto new_ids = getNewCloudProductIds")
+    require("&complete, have_full_library, !mock_mode_.load()" in controller_source and
+            "ctrl->rememberCloudPageMetadata(locale, updates)" in main_source and
+            "restoreCloudMetadata(expected_locale)" in controller_source and
+            "restoreCloudMetadata(locale)" in controller_source and
+            "cloud_cache::clearMetadata(" in controller_source,
+            "enable concurrent feeds and account-scoped page persistence on device")
+
+    recent_index = api_source.find("parseRecent(mru_started ? recent_feed.take()")
+    new_index = api_source.find("parseNew(new_started ? new_feed.take()")
     hydrate_index = api_source.find("hydrateCatalogProducts(hydrate_ids")
     require(0 <= recent_index < hydrate_index and 0 <= new_index < hydrate_index,
             "recent and new title IDs must be known before catalog hydration")
@@ -128,7 +135,9 @@ def main() -> None:
             "a card must not claim ownership of the shared Xbox placeholder texture")
     require("replacePosterTexture" in poster_source and
             "image->setFreeTexture(false)" not in poster_source and
-            poster_source.find("image->setImageFromMem") <
+            "image->setImageFromMem" not in poster_source and
+            0 <= poster_source.find("nvgCreateImageRGBA") <
+            poster_source.find("image->innerSetImage(texture)") <
             poster_source.find("image->setFreeTexture(true)"),
             "poster replacement must preserve the shared placeholder before owning the new texture")
     require("CloudLibraryFilter::Recent" in cloud_model and
@@ -245,10 +254,10 @@ def main() -> None:
     queue_insert = load_body.find("g_queue.push_back")
     require(0 <= batch_guard < pointer_lock < queue_insert,
             "poster views must be generation-checked and locked before queueing")
-    require("isBatchCurrent" in poster_source and
-            poster_source.find("isBatchCurrent") <
-            poster_source.find("image->setImageFromMem"),
-            "stale poster callbacks must not write to replaced image views")
+    require(0 <= poster_source.find("decodePoster(*body)") <
+            poster_source.find("runOnUiAndWait([ready, batch]") <
+            poster_source.find("isBatchCurrent(batch)) replacePosterTexture"),
+            "only worker-decoded pixels from the current batch may reach the GPU")
     require("poster_batch" in main_source and
             "PosterLoader::BatchId poster_batch" in cloud_card,
             "cloud cards must retain the originating poster batch")

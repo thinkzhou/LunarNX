@@ -1,5 +1,6 @@
 #include "stream_controller.h"
 #include "cloud_library_cache.h"
+#include "cloud_metadata_store.h"
 #include "xbox_ice_preferences.h"
 #include "../api/api_constants.h"
 
@@ -238,6 +239,7 @@ void StreamController::signOut() {
     std::remove(cloud_path.c_str());
     std::remove((cloud_path + ".tmp").c_str());
     std::remove((cloud_path + ".bak").c_str());
+    cloud_cache::clearMetadata(cloud_path + ".meta");
     std::remove(lunar::get_xbox_ice_preferences_path());
     setState(StreamState::Idle, "Signed out");
     signing_out_ = false;
@@ -402,6 +404,45 @@ bool StreamController::cloudLibraryPartial() const {
     return cloud_library_partial_ && !cloud_titles_.empty();
 }
 
+void StreamController::rememberCloudPageMetadata(
+    const std::string& locale, const std::vector<api::CloudTitle>& updates) {
+    // An in-flight refresh or sign-out takes precedence over a cache write.
+    std::unique_lock<std::mutex> auth_lock(auth_operation_mutex_, std::try_to_lock);
+    if (!auth_lock.owns_lock() || updates.empty() || signing_out_.load() ||
+        mock_mode_.load() || !auth_ || platform::networkWorkersShuttingDown() ||
+        locale != getPreferredGameLanguage()) return;
+    const auto owner = cloud_cache::ownerKey(auth_->getUserHash());
+    if (owner.empty()) return;
+    const auto start = lunar::diagnosticMonotonicMs();
+    const auto path = std::string(lunar::get_cloud_library_cache_path()) + ".meta";
+    const bool ok = cloud_cache::appendMetadata(path, owner, locale, updates);
+    lunar::diagnosticLog("xcloud-perf", "page_store_ms=%llu updates=%zu ok=%d",
+        static_cast<unsigned long long>(lunar::diagnosticMonotonicMs() - start), updates.size(), ok);
+}
+
+void StreamController::restoreCloudMetadata(const std::string& locale) {
+    // Caller holds auth_operation_mutex_. Never do SD reads under the UI lock.
+    if (!auth_ || mock_mode_.load() || signing_out_.load()) return;
+    const auto start = lunar::diagnosticMonotonicMs();
+    const auto path = std::string(lunar::get_cloud_library_cache_path()) + ".meta";
+    const auto metadata = cloud_cache::loadMetadata(path, cloud_cache::ownerKey(auth_->getUserHash()), locale);
+    if (metadata.empty()) return;
+    size_t hits = 0;
+    {
+        std::lock_guard<std::mutex> lock(stream_lifecycle_mutex_);
+        if (preferred_game_language_ != locale || signing_out_.load()) return;
+        for (auto* rows : {&cloud_titles_, &recent_cloud_titles_, &new_cloud_titles_}) {
+            for (auto& title : *rows) {
+                const bool missing = api::XboxApiClient::needsCloudMetadata(title);
+                cloud_cache::fillMissingMetadata(title, metadata);
+                if (missing && !api::XboxApiClient::needsCloudMetadata(title)) ++hits;
+            }
+        }
+    }
+    lunar::diagnosticLog("xcloud-perf", "page_restore_ms=%llu products=%zu resolved_rows=%zu",
+        static_cast<unsigned long long>(lunar::diagnosticMonotonicMs() - start), metadata.size(), hits);
+}
+
 bool StreamController::restoreCloudTitlesFromCache() {
     std::lock_guard<std::mutex> auth_lock(auth_operation_mutex_);
     if (!loadCloudLibraryCache(true)) return false;
@@ -510,8 +551,12 @@ bool StreamController::fetchCloudTitles(bool force_refresh) {
     std::vector<api::CloudTitle> newly;
     bool complete = false;
     const bool have_full_library = hasCloudTitles() && !cloudLibraryPartial();
+    if (have_full_library) {
+        recent = getRecentCloudTitles();
+        newly = getNewCloudTitles();
+    }
     auto titles = api->getHydratedCloudLibrary(&recent, &newly, signout_requested,
-                                             &complete, have_full_library);
+                                               &complete, have_full_library, !mock_mode_.load());
     std::string api_error = api->getLastError();
     // Keep the last complete library on timeout, including a salvaged JSON
     // prefix or an MRU-only response. Never save those as the full catalog.
@@ -552,7 +597,9 @@ bool StreamController::fetchCloudTitles(bool force_refresh) {
             return false;
         }
     }
+    // Keep page data out of the snapshot so a refresh cannot extend its TTL.
     if (complete && !mock_mode_.load()) saveCloudLibraryCache();
+    restoreCloudMetadata(locale);
     return true;
 }
 
@@ -675,12 +722,15 @@ bool StreamController::loadCloudLibraryCache(bool allow_stale) {
     cJSON_Delete(root);
     if (library.empty()) return false;
 
-    std::lock_guard<std::mutex> lock(stream_lifecycle_mutex_);
-    if (signing_out_.load() || preferred_game_language_ != expected_locale) return false;
-    cloud_library_partial_ = false;
-    cloud_titles_ = std::move(library);
-    recent_cloud_titles_ = std::move(recent);
-    new_cloud_titles_ = std::move(newly);
+    {
+        std::lock_guard<std::mutex> lock(stream_lifecycle_mutex_);
+        if (signing_out_.load() || preferred_game_language_ != expected_locale) return false;
+        cloud_library_partial_ = false;
+        cloud_titles_ = std::move(library);
+        recent_cloud_titles_ = std::move(recent);
+        new_cloud_titles_ = std::move(newly);
+    }
+    restoreCloudMetadata(expected_locale);
     lunar::diagnosticLog("stream-controller",
                          "Cloud library cache loaded stale=%s allow_stale=%s",
                          stale ? "true" : "false",

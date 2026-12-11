@@ -32,7 +32,10 @@ c++ "${flags[@]}" tests/xcloud_page_metadata_test.cpp src/api/xbox_api_client.cp
 c++ "${flags[@]}" tests/cloud_library_model_test.cpp src/ui/cloud_library_model.cpp -o "$work/views"
 "$work/page"
 "$work/views"
+c++ "${flags[@]}" tests/xcloud_metadata_store_test.cpp -o "$work/store"
+"$work/store"
 bash tests/xcloud_poster_test.sh
+python3 tests/xcloud_latency_test.py
 python3 tests/xcloud_http_reuse_test.py
 python3 tests/xcloud_library_ux_test.py
 python3 tests/xcloud_game_language_test.py

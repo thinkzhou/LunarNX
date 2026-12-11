@@ -1,4 +1,5 @@
 #include "poster_loader.h"
+#include "poster_decode.h"
 
 #include "../api/http_client.h"
 #include "../common.h"
@@ -96,8 +97,7 @@ bool hasImageSignature(const std::string& bytes) {
     if (bytes.size() >= sizeof(png) &&
         std::equal(std::begin(png), std::end(png),
                    reinterpret_cast<const unsigned char*>(bytes.data()))) return true;
-    return bytes.size() >= 12 && bytes.compare(0, 4, "RIFF") == 0 &&
-           bytes.compare(8, 4, "WEBP") == 0;
+    return false;
 }
 
 void ensurePosterCacheDirectory() {
@@ -235,25 +235,20 @@ bool isBatchCurrent(PosterLoader::BatchId batch) {
     return batch != 0 && batch == g_batch;
 }
 
-void replacePosterTexture(brls::Image* image,
-                          const std::shared_ptr<const std::string>& bytes) {
-    if (!image || !bytes || bytes->empty()) return;
-
-    // Borealis marks resource placeholders non-owning. Preserve the flag:
-    // innerSetImage frees a previous owned poster on success, and leaves
-    // both the previous texture and its ownership intact on decode failure.
+void replacePosterTexture(brls::Image* image, const DecodedPoster& poster) {
+    // Only the UI thread touches NanoVG. Keep the existing ownership flag
+    // until innerSetImage has released the old texture (if owned).
     const auto start = std::chrono::steady_clock::now();
-    const int previous_texture = image->getTexture();
-    image->setImageFromMem(
-        reinterpret_cast<const unsigned char*>(bytes->data()),
-        static_cast<int>(bytes->size()));
-    if (image->getTexture() != previous_texture) {
-        image->setFreeTexture(true);
-    }
+    auto* context = brls::Application::getNVGContext();
+    if (!context) return;
+    const int texture = nvgCreateImageRGBA(context, poster.width, poster.height, 0, poster.rgba.get());
+    if (texture <= 0) return;
+    image->innerSetImage(texture);
+    image->setFreeTexture(true);
     const auto elapsed = std::chrono::steady_clock::now() - start;
-    lunar::diagnosticLog("xcloud-perf", "poster_apply_us=%lld bytes=%zu",
+    lunar::diagnosticLog("xcloud-perf", "poster_apply_us=%lld width=%d height=%d",
         static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count()),
-        bytes->size());
+        poster.width, poster.height);
 }
 
 void unlockJob(PosterJob& job) {
@@ -319,38 +314,50 @@ void runQueueWorker() {
             std::lock_guard<std::mutex> lock(g_mutex);
             body = findCachedPosterLocked(url);
         }
-        if (!body && !cancelled()) {
-            body = readDiskPoster(url);
-            if (!body && !cancelled()) {
-                if (!client) client.emplace().setResponseLimitBytes(kMaximumPosterBytes);
-                auto& http = *client;
-                auto resp = http.get(url, {{"Accept", "image/*"}}, cancelled);
-                // A truncated or cancelled transfer can still carry HTTP 200.
-                if (!cancelled() && !resp.network_error && resp.status_code == 200 &&
-                    resp.body.size() <= kMaximumPosterBytes && hasImageSignature(resp.body)) {
-                    writeDiskPoster(url, resp.body, batch);
-                    body = std::make_shared<const std::string>(std::move(resp.body));
-                } else {
-                    lunar::diagnosticLog("poster", "download skipped seq=%u status=%d",
-                                         job.seq, resp.status_code);
-                }
+        const bool memory_hit = static_cast<bool>(body);
+        if (!body && !cancelled()) body = readDiskPoster(url);
+        auto decode = [&]() -> DecodedPoster {
+            if (!body || cancelled()) return {};
+            const auto start = std::chrono::steady_clock::now();
+            auto poster = decodePoster(*body);
+            const auto elapsed = std::chrono::steady_clock::now() - start;
+            lunar::diagnosticLog("xcloud-perf", "poster_decode_us=%lld bytes=%zu ok=%d",
+                static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count()),
+                body->size(), poster.rgba ? 1 : 0);
+            return poster;
+        };
+
+        auto poster = decode();
+        if (!poster.rgba && !memory_hit && !cancelled()) {
+            // A cache file written by an older build may have only a
+            // plausible signature. Retry it once and never save invalid data.
+            if (body) std::remove(cachedPosterPath(url).c_str());
+            if (!client) client.emplace().setResponseLimitBytes(kMaximumPosterBytes);
+            auto& http = *client;
+            auto resp = http.get(url, {{"Accept", "image/jpeg, image/png"}}, cancelled);
+            if (!cancelled() && !resp.network_error && resp.status_code == 200 &&
+                resp.body.size() <= kMaximumPosterBytes && hasImageSignature(resp.body)) {
+                body = std::make_shared<const std::string>(std::move(resp.body));
+                poster = decode();
+                if (poster.rgba && !cancelled()) writeDiskPoster(url, *body, batch);
             }
-            if (body && !cancelled()) {
-                std::lock_guard<std::mutex> lock(g_mutex);
-                cachePosterLocked(url, body);
-            }
+        }
+        if (poster.rgba && !memory_hit && !cancelled()) {
+            std::lock_guard<std::mutex> lock(g_mutex);
+            cachePosterLocked(url, body);
         }
 
         // beginBatch/shutdown already returned the active image lock on the UI.
         if (!isBatchCurrent(batch)) continue;
-        if (!runOnUiAndWait([body, batch]() {
+        auto ready = std::make_shared<DecodedPoster>(std::move(poster));
+        if (!runOnUiAndWait([ready, batch]() {
             brls::Image* image;
             {
                 std::lock_guard<std::mutex> lock(g_mutex);
                 image = std::exchange(g_active_image, nullptr);
             }
             if (!image) return;
-            if (body && isBatchCurrent(batch)) replacePosterTexture(image, body);
+            if (ready->rgba && isBatchCurrent(batch)) replacePosterTexture(image, *ready);
             image->ptrUnlock();
         })) {
             markWorkerIdle();

@@ -34,6 +34,12 @@ public:
                      CancelCallback cancel = {});
 
     void setDefaultHeader(const std::string& key, const std::string& value);
+    // Optional deadline per transfer on a dedicated handle. A zero
+    // value uses the normal build timeout. Cannot extend the build timeout.
+    void setTransferTimeoutMs(long limit) {
+        std::lock_guard<std::timed_mutex> lock(mutex_);
+        timeout_ms_ = limit;
+    }
     // Per-client cap on the decoded response body. Default is unlimited.
     void setResponseLimitBytes(std::size_t bytes) {
         std::lock_guard<std::timed_mutex> lock(mutex_);
@@ -44,6 +50,7 @@ private:
     std::map<std::string, std::string> default_headers_;
     void* curl_handle_ = nullptr;
     std::string body_buf_;
+    long timeout_ms_ = 0;
     std::size_t response_limit_ = std::string::npos;
     std::map<std::string, std::string> resp_headers_;
     std::timed_mutex mutex_;

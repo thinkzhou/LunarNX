@@ -17,6 +17,7 @@ using Headers = std::map<std::string, std::string>;
 int posts = 0, gets = 0;
 bool interrupted = false;
 std::string new_ids = "[]";
+std::string mru = R"([{"titleId":"first","productId":"shared"}])";
 std::string request;
 std::string endpoint;
 Headers headers;
@@ -42,7 +43,7 @@ HttpResponse HttpClient::get(const std::string& url, const Headers&, CancelCallb
         result.body = library;
         result.network_error = interrupted;
     } else if (url == "http://mock/v2/titles/mru?mr=25") {
-        result.body = R"([{"titleId":"first","productId":"shared"}])";
+        result.body = mru;
     } else {
         assert(url.find("http://mock/sigls/") == 0);
         result.body = new_ids;
@@ -148,6 +149,23 @@ int main() {
     assert(all[0].title_id != all[1].title_id);
     assert(recent.size() == 1 && recent.front().title_id == "first");
     assert(recent.front().is_recent && recent.front().name == "Example");
+
+    // Invalid auxiliary data may preserve membership, never a stale target.
+    const auto saved_mru = mru;
+    const auto saved_new = new_ids;
+    recent.push_back({"deleted", "SHARED", "Removed sibling", "", ""});
+    std::vector<CloudTitle> added{{"old-id", "ITEM78", "Old name", "", ""}, {"gone", "ABSENT", "", "", ""}};
+    mru = "{";
+    new_ids = "{}";
+    api.getHydratedCloudLibrary(&recent, &added, {}, &complete_library, true);
+    assert(complete_library && recent.size() == 1 && recent[0].title_id == "first");
+    assert(added.size() == 1 && added[0].title_id == "launch78" && added[0].name != "Old name");
+    mru = R"({"results":[]})";
+    new_ids = "[]";
+    api.getHydratedCloudLibrary(&recent, &added, {}, &complete_library, true);
+    assert(complete_library && recent.empty() && added.empty());
+    mru = saved_mru;
+    new_ids = saved_new;
 
     // On refresh, a damaged response must not replace a complete snapshot,
     // or cause a chain of MRU/feed/store requests whose results will be discarded.

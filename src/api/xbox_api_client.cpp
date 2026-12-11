@@ -11,6 +11,12 @@
 #include <cctype>
 #include <cstring>
 #include <unordered_map>
+#include <future>
+#include <memory>
+#include <optional>
+#if defined(__SWITCH__) || defined(LUNARNX_TEST_CLOUD_WORKERS)
+#include "../platform/network_worker.h"
+#endif
 
 namespace lunar::api {
 namespace {
@@ -1007,7 +1013,8 @@ static std::string salvageCloudTitleJson(const std::string& body) {
 }
 
 std::vector<CloudTitle> XboxApiClient::parseCloudTitleList(
-    const std::string& body, bool* repaired) {
+    const std::string& body, bool* repaired, bool* valid) {
+    if (valid) *valid = false;
     std::vector<CloudTitle> titles;
     cJSON* root = cJSON_Parse(body.c_str());
     if (repaired) {
@@ -1025,6 +1032,7 @@ std::vector<CloudTitle> XboxApiClient::parseCloudTitleList(
         if (cJSON_IsArray(root)) results = root;
     }
     if (results && cJSON_IsArray(results)) {
+        if (valid) *valid = true;
         titles.reserve(static_cast<size_t>(cJSON_GetArraySize(results)));
         // cJSON arrays are linked lists. Indexing each element is quadratic.
         cJSON* item = nullptr;
@@ -1095,6 +1103,13 @@ std::vector<std::string> XboxApiClient::loadOfficialProductIds() const {
     return ids;
 }
 
+// Only for dedicated public catalog handles. Never change the account,
+// token refresh or streaming session client's timeout.
+static void configureProductLookup(HttpClient& http) {
+    http.setTransferTimeoutMs(8000);
+    http.setResponseLimitBytes(8 * 1024 * 1024);
+}
+
 bool XboxApiClient::needsCloudMetadata(const CloudTitle& title) {
     return !title.product_id.empty() &&
            (title.title_id.empty() || title.image_url.empty() || title.name.empty() ||
@@ -1122,6 +1137,7 @@ std::vector<CloudTitle> XboxApiClient::fetchCloudPageMetadataWithClient(
     }
     if (ids.empty() || (cancel && cancel())) return {};
 
+    configureProductLookup(http);
     XboxApiClient catalog(http, {}, {}, {});
     catalog.setCatalogBaseUrl(catalog_base_url);
     catalog.setCatalogLanguage(locale);
@@ -1146,7 +1162,7 @@ std::vector<CloudTitle> XboxApiClient::fetchCloudPageMetadataWithClient(
 std::vector<CloudTitle> XboxApiClient::hydrateCatalogProducts(
     const std::vector<std::string>& product_ids,
     const std::map<std::string, CloudTitle>& v2_by_product,
-    HttpClient::CancelCallback cancel) {
+    HttpClient::CancelCallback cancel, HttpClient* public_http) {
     std::vector<CloudTitle> out;
     if (product_ids.empty()) return out;
 
@@ -1177,23 +1193,17 @@ std::vector<CloudTitle> XboxApiClient::hydrateCatalogProducts(
         const std::string url = catalog_origin +
             "/v3/products?market=US&language=" + catalog_language_ +
             "&hydration=RemoteLowJade0";
-        auto resp = http_.post(url, body_str ? body_str : "{}", headers, cancel);
+        auto& client = public_http ? *public_http : http_;
+        auto resp = client.post(url, body_str ? body_str : "{}", headers, cancel);
         free(body_str);
         if (cancel && cancel()) return {};
         traceXboxResponse("catalog-products", url, resp);
 
-        if (resp.status_code != 200 && resp.body.empty()) {
+        if (resp.network_error || resp.status_code != 200) {
             lunar::diagnosticLog("xbox-api", "Catalog hydration chunk failed offset=%zu status=%d",
                                  offset, resp.status_code);
             continue;
         }
-        if (resp.status_code != 200) {
-            lunar::diagnosticLog("xbox-api",
-                                 "Catalog hydration chunk soft-fail offset=%zu status=%d body_len=%zu err=%s",
-                                 offset, resp.status_code, resp.body.size(),
-                                 resp.error_message.c_str());
-        }
-
         cJSON* root = cJSON_Parse(resp.body.c_str());
         if (!root) {
             std::string salvaged = salvageCloudTitleJson(resp.body);
@@ -1253,23 +1263,32 @@ std::vector<CloudTitle> XboxApiClient::hydrateCatalogProducts(
 }
 
 std::vector<CloudTitle> XboxApiClient::getRecentCloudTitles(HttpClient::CancelCallback cancel) {
-    last_error_.clear();
+    return parseRecent(requestRecent(http_, std::move(cancel)));
+}
+
+HttpResponse XboxApiClient::requestRecent(HttpClient& http, HttpClient::CancelCallback cancel) const {
     std::string url = base_url_ + "/v2/titles/mru?mr=25";
     std::map<std::string, std::string> headers;
     headers["Content-Type"] = "application/json";
     headers["Authorization"] = "Bearer " + gssv_token_;
     headers["Accept-Language"] = catalog_language_;
 
-    auto resp = http_.get(url, headers, cancel);
+    auto resp = http.get(url, headers, std::move(cancel));
     traceXboxResponse("cloud-titles-mru", url, resp);
-    if (resp.status_code != 200) {
+    return resp;
+}
+
+std::vector<CloudTitle> XboxApiClient::parseRecent(const HttpResponse& resp, bool* valid) {
+    if (valid) *valid = false;
+    last_error_.clear();
+    if (resp.network_error || resp.status_code != 200) {
         last_error_ = resp.network_error
             ? "Could not load recent cloud titles. Check WiFi and try again."
             : "Recent cloud titles request failed. HTTP " + std::to_string(resp.status_code) + ".";
         lunar::diagnosticLog("xbox-api", "Recent cloud titles failed status=%d", resp.status_code);
         return {};
     }
-    auto titles = parseCloudTitleList(resp.body);
+    auto titles = parseCloudTitleList(resp.body, nullptr, valid);
     for (auto& t : titles) t.is_recent = true;
     if (titles.empty() && last_error_.empty()) {
         last_error_ = "No recent cloud titles found for this account.";
@@ -1323,20 +1342,29 @@ std::vector<CloudTitle> XboxApiClient::getCloudTitles(HttpClient::CancelCallback
 }
 
 std::vector<std::string> XboxApiClient::getNewCloudProductIds(HttpClient::CancelCallback cancel) {
-    std::vector<std::string> ids;
-    last_error_.clear();
+    return parseNew(requestNew(http_, std::move(cancel)));
+}
+
+HttpResponse XboxApiClient::requestNew(HttpClient& http, HttpClient::CancelCallback cancel) const {
     const std::string catalog_origin = catalog_base_url_.empty()
         ? "https://catalog.gamepass.com"
         : catalog_base_url_;
     const std::string sigls_url = catalog_origin +
         "/sigls/v2?id=f13cf6b4-57e6-4459-89df-6aec18cf0538" +
         "&market=US&language=" + catalog_language_;
-    auto resp = http_.get(sigls_url,
+    auto resp = http.get(sigls_url,
                           {{"Accept", "application/json"},
                            {"Accept-Language", catalog_language_}},
                           cancel);
     traceXboxResponse("cloud-new-titles", sigls_url, resp);
-    if (resp.status_code != 200) {
+    return resp;
+}
+
+std::vector<std::string> XboxApiClient::parseNew(const HttpResponse& resp, bool* valid) {
+    if (valid) *valid = false;
+    std::vector<std::string> ids;
+    last_error_.clear();
+    if (resp.network_error || resp.status_code != 200) {
         lunar::diagnosticLog("xbox-api", "New titles sigls failed status=%d", resp.status_code);
         return ids;
     }
@@ -1344,6 +1372,7 @@ std::vector<std::string> XboxApiClient::getNewCloudProductIds(HttpClient::Cancel
     if (!root) return ids;
     cJSON* arr = cJSON_IsArray(root) ? root : cJSON_GetObjectItem(root, "siglAttributes");
     if (arr && cJSON_IsArray(arr)) {
+        if (valid) *valid = true;
         cJSON* item = nullptr;
         cJSON_ArrayForEach(item, arr) {
             if (!item) continue;
@@ -1362,16 +1391,87 @@ std::vector<std::string> XboxApiClient::getNewCloudProductIds(HttpClient::Cancel
     return out;
 }
 
+namespace {
+
+// Each auxiliary transfer owns an easy handle. Only I/O overlaps. cJSON
+// uses global parse-error state and last_error_ belongs to the caller.
+class CloudFeed {
+public:
+    ~CloudFeed() {
+        if (pending_.valid()) pending_.wait();
+    }
+
+    template<class Download>
+    void start(const char* name, long timeout_ms, Download download) try {
+        client_.emplace().setTransferTimeoutMs(timeout_ms);
+        client_->setResponseLimitBytes(2 * 1024 * 1024);
+        auto run = [this, download = std::move(download)] {
+            const auto start = lunar::diagnosticMonotonicMs();
+            auto response = download(*client_);
+            duration_ms = lunar::diagnosticMonotonicMs() - start;
+            return response;
+        };
+#if defined(__SWITCH__) || defined(LUNARNX_TEST_CLOUD_WORKERS)
+        // Use the same stack budget as the poster worker and participate in
+        // shutdown. The owner waits on every exit, including cancellation.
+        auto task = std::make_shared<std::packaged_task<HttpResponse()>>(std::move(run));
+        auto result = task->get_future();
+        if (lunar::platform::startNetworkWorker(name, [task] { (*task)(); }, 1024 * 1024))
+            pending_ = std::move(result);
+#else
+        (void)name;
+        pending_ = std::async(std::launch::async, std::move(run));
+#endif
+    } catch (const std::exception&) {
+        // Allocation or thread creation failed. Use the configured handle
+        // synchronously if available, preserving the auxiliary deadline.
+        lunar::diagnosticLog("xcloud-perf", "serial fallback for %s", name);
+    }
+
+    bool started() const { return pending_.valid(); }
+    HttpResponse take() {
+        try {
+            return pending_.get();
+        } catch (...) {
+            HttpResponse failure;
+            failure.network_error = true;
+            return failure;
+        }
+    }
+    HttpClient& clientOr(HttpClient& fallback) { return client_ ? *client_ : fallback; }
+    HttpClient* client() { return client_ ? &*client_ : nullptr; }
+    uint64_t duration_ms = 0;
+
+private:
+    std::optional<HttpClient> client_;
+    std::future<HttpResponse> pending_;
+};
+
+} // namespace
+
 std::vector<CloudTitle> XboxApiClient::getHydratedCloudLibrary(
     std::vector<CloudTitle>* recent_out,
     std::vector<CloudTitle>* new_out,
-    HttpClient::CancelCallback cancel, bool* complete, bool require_complete) {
+    HttpClient::CancelCallback cancel, bool* complete, bool require_complete, bool parallel) {
     last_error_.clear();
     if (complete) *complete = false;
+    std::vector<CloudTitle> previous_recent, previous_new;
+    if (require_complete && recent_out) previous_recent.swap(*recent_out);
+    if (require_complete && new_out) previous_new.swap(*new_out);
     if (recent_out) recent_out->clear();
     if (new_out) new_out->clear();
     if (cancel && cancel()) return {};
     const auto begin = lunar::diagnosticMonotonicMs();
+    CloudFeed recent_feed, new_feed;
+    auto start_feeds = [&] {
+        recent_feed.start("cloud-mru", 6000, [this, cancel](HttpClient& http) {
+            return requestRecent(http, cancel);
+        });
+        new_feed.start("cloud-new", 3000, [this, cancel](HttpClient& http) {
+            return requestNew(http, cancel);
+        });
+    };
+    if (parallel && !require_complete) start_feeds();
     bool full = false;
     auto v2_titles = getCloudTitles(cancel, &full);
     // An existing complete snapshot beats every fallback. Do not queue
@@ -1379,28 +1479,32 @@ std::vector<CloudTitle> XboxApiClient::getHydratedCloudLibrary(
     if (require_complete && !full) return {};
     if (cancel && cancel()) return {};
     const auto v2_end = lunar::diagnosticMonotonicMs();
+    if (parallel && require_complete) start_feeds();
     std::string library_error = last_error_;
-    std::vector<CloudTitle> recent_raw;
-    bool used_recent_fallback = false;
-    if (v2_titles.empty()) {
-        recent_raw = getRecentCloudTitles(cancel);
-        if (!recent_raw.empty()) {
-            lunar::diagnosticLog("xbox-api",
-                                 "Full /v2/titles empty/failed; using recent titles as base count=%zu",
-                                 recent_raw.size());
-            v2_titles = recent_raw;
-            used_recent_fallback = true;
-            last_error_.clear();
-            library_error.clear();
-        } else if (!last_error_.empty()) {
-            library_error = last_error_;
-        }
-    } else {
-        recent_raw = getRecentCloudTitles(cancel);
-    }
+    const bool mru_started = recent_feed.started();
+    bool recent_valid = false;
+    auto recent_raw = parseRecent(mru_started ? recent_feed.take() :
+                                  requestRecent(recent_feed.clientOr(http_), cancel),
+                                  &recent_valid);
+    // Failed feed and valid empty feed have different meanings. Do not
+    // promote cached MRU to a replacement for an incomplete account library.
+    if (full && !recent_valid) recent_raw = std::move(previous_recent);
     if (cancel && cancel()) return {};
     const auto mru_end = lunar::diagnosticMonotonicMs();
-    auto new_ids = getNewCloudProductIds(cancel);
+    const bool used_recent_fallback = v2_titles.empty() && !recent_raw.empty();
+    if (used_recent_fallback) {
+        v2_titles = recent_raw;
+        library_error.clear();
+    } else if (v2_titles.empty() && !last_error_.empty()) {
+        library_error = last_error_;
+    }
+    const bool new_started = new_feed.started();
+    bool new_valid = false;
+    auto new_ids = parseNew(new_started ? new_feed.take() :
+                            requestNew(new_feed.clientOr(http_), cancel), &new_valid);
+    if (full && !new_valid) {
+        for (const auto& title : previous_new) new_ids.push_back(title.product_id);
+    }
     if (cancel && cancel()) return {};
     const auto new_end = lunar::diagnosticMonotonicMs();
 
@@ -1458,7 +1562,9 @@ std::vector<CloudTitle> XboxApiClient::getHydratedCloudLibrary(
     }
     for (const auto& id : official) append_hydrate_id(id);
 
-    auto hydrated = hydrateCatalogProducts(hydrate_ids, v2_by_product, cancel);
+    // Reuse the public feed's connection only after its GET has finished.
+    if (new_feed.client()) configureProductLookup(*new_feed.client());
+    auto hydrated = hydrateCatalogProducts(hydrate_ids, v2_by_product, cancel, new_feed.client());
     if (cancel && cancel()) return {};
     const auto products_end = lunar::diagnosticMonotonicMs();
 
@@ -1535,6 +1641,9 @@ std::vector<CloudTitle> XboxApiClient::getHydratedCloudLibrary(
         for (const auto& recent : recent_raw) {
             auto target = by_title.find(recent.title_id);
             auto sku = by_product.find(recent.product_id);
+            // An old launch ID must never resolve to a sibling SKU target.
+            if (!recent_valid && target == by_title.end() &&
+                (!recent.title_id.empty() || sku == by_product.end())) continue;
             auto resolved = target != by_title.end() ? *target->second :
                 (sku != by_product.end() ? *sku->second : recent);
             resolved.is_recent = true;
@@ -1549,11 +1658,12 @@ std::vector<CloudTitle> XboxApiClient::getHydratedCloudLibrary(
     }
     if (complete) *complete = full;
     lunar::diagnosticLog("xcloud-perf",
-        "library=%zu complete=%d v2_ms=%llu mru_ms=%llu new_ms=%llu products_ms=%llu merge_ms=%llu",
-        library.size(), full ? 1 : 0,
+        "library=%zu complete=%d parallel=%d mru_ok=%d new_ok=%d feeds_ms=%llu v2_ms=%llu mru_ms=%llu new_ms=%llu products_ms=%llu merge_ms=%llu",
+        library.size(), full ? 1 : 0, mru_started + new_started, recent_valid, new_valid,
+        static_cast<unsigned long long>(new_end - begin),
         static_cast<unsigned long long>(v2_end - begin),
-        static_cast<unsigned long long>(mru_end - v2_end),
-        static_cast<unsigned long long>(new_end - mru_end),
+        static_cast<unsigned long long>(mru_started ? recent_feed.duration_ms : mru_end - v2_end),
+        static_cast<unsigned long long>(new_started ? new_feed.duration_ms : new_end - mru_end),
         static_cast<unsigned long long>(products_end - new_end),
         static_cast<unsigned long long>(lunar::diagnosticMonotonicMs() - products_end));
     return library;

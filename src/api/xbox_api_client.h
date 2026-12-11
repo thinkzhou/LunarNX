@@ -79,13 +79,17 @@ public:
     std::vector<CloudTitle> getCloudTitles(HttpClient::CancelCallback cancel = {},
                                            bool* complete = nullptr);
     // XStreaming-aligned library: /v2/titles + official productIds + catalog hydration.
+    // With parallel=true, cancel may run on multiple workers. The caller
+    // must supply a thread-safe predicate. No task outlives this call.
     // Only a complete /v2/titles result may replace the persistent library.
+    // With require_complete, existing recent_out and new_out are fallback
+    // memberships for failed feeds. Only rows in the fresh directory survive.
     // A partial download or MRU fallback is still useful for temporary browsing.
     std::vector<CloudTitle> getHydratedCloudLibrary(
         std::vector<CloudTitle>* recent_out = nullptr,
         std::vector<CloudTitle>* new_out = nullptr,
         HttpClient::CancelCallback cancel = {}, bool* complete = nullptr,
-        bool require_complete = false);
+        bool require_complete = false, bool parallel = false);
     // product ids from Game Pass "new" sigls feed
     std::vector<std::string> getNewCloudProductIds(HttpClient::CancelCallback cancel = {});
 
@@ -150,12 +154,17 @@ public:
 
 private:
     std::string sessionBasePath() const;
-    std::vector<CloudTitle> parseCloudTitleList(const std::string& body, bool* repaired = nullptr);
+    std::vector<CloudTitle> parseCloudTitleList(const std::string& body, bool* repaired = nullptr,
+                                                bool* valid = nullptr);
+    HttpResponse requestRecent(HttpClient& http, HttpClient::CancelCallback cancel) const;
+    HttpResponse requestNew(HttpClient& http, HttpClient::CancelCallback cancel) const;
+    std::vector<CloudTitle> parseRecent(const HttpResponse& resp, bool* valid = nullptr);
+    std::vector<std::string> parseNew(const HttpResponse& resp, bool* valid = nullptr);
     std::vector<std::string> loadOfficialProductIds() const;
     std::vector<CloudTitle> hydrateCatalogProducts(
         const std::vector<std::string>& product_ids,
         const std::map<std::string, CloudTitle>& v2_by_product,
-        HttpClient::CancelCallback cancel);
+        HttpClient::CancelCallback cancel, HttpClient* public_http = nullptr);
     static std::string normalizeProductId(std::string id);
 
     HttpClient& http_;

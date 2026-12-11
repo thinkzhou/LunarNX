@@ -1283,7 +1283,8 @@ void MainActivity::requestCloudMetadata() {
     // Only one page job runs at a time. Keep a separate curl handle so a
     // healthy connection survives page changes without locking the auth client.
     const bool started = platform::startNetworkWorker("cloud-page",
-        [this, alive, cancel, locale, http = cloud_catalog_http_, page = std::move(missing)]() mutable {
+        [this, alive, cancel, locale, ctrl = ctrl_, http = cloud_catalog_http_,
+         page = std::move(missing)]() mutable {
             const auto stopped = [alive, cancel] {
                 return !alive->load() || cancel->load() || platform::networkWorkersShuttingDown();
             };
@@ -1293,6 +1294,7 @@ void MainActivity::requestCloudMetadata() {
                 if (!http) http = std::make_shared<api::HttpClient>();
                 updates = api::XboxApiClient::fetchCloudPageMetadataWithClient(
                     *http, page, locale, stopped);
+                if (!updates.empty() && !stopped()) ctrl->rememberCloudPageMetadata(locale, updates);
             } catch (...) {
                 lunar::diagnosticLog("ui-main", "cloud page lookup failed");
             }
