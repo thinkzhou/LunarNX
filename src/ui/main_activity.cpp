@@ -8,6 +8,7 @@
 #include "cloud_game_card.h"
 #include "cloud_library_model.h"
 #include "grid_navigation.h"
+#include <borealis/views/hint.hpp>
 #include "../diagnostics.h"
 #include "../platform/network_worker.h"
 #include <utility>
@@ -99,6 +100,7 @@ brls::View* MainActivity::createContentView() {
     const auto& p = uiPalette();
 
     auto* workspace = new brls::Box(brls::Axis::ROW);
+    workspace_ = workspace;
     workspace->setBackgroundColor(p.background);
     workspace->registerAction(brls::getStr("lunarnx/common/back"),
         brls::ControllerButton::BUTTON_B,
@@ -236,10 +238,17 @@ brls::View* MainActivity::createContentView() {
     content_header->setAlignItems(brls::AlignItems::CENTER);
     auto* content_labels = new brls::Box(brls::Axis::COLUMN);
     content_labels->setGrow(1.0f);
+    auto* title_row = new brls::Box(brls::Axis::ROW);
+    title_row->setAlignItems(brls::AlignItems::CENTER);
     content_title_ = new brls::Label();
     content_title_->setFontSize(25);
     content_title_->setTextColor(p.text);
-    content_labels->addView(content_title_);
+    title_row->addView(content_title_);
+    cloud_count_ = makeMutedLabel("", 17);
+    cloud_count_->setMarginLeft(16);
+    cloud_count_->setVisibility(brls::Visibility::GONE);
+    title_row->addView(cloud_count_);
+    content_labels->addView(title_row);
     content_subtitle_ = makeMutedLabel("", 13);
     content_labels->addView(content_subtitle_);
     content_header->addView(content_labels);
@@ -278,8 +287,13 @@ brls::View* MainActivity::createContentView() {
     cloud_toolbar_->setAlignItems(brls::AlignItems::CENTER);
 
     auto shoulder = [this](const char* text) {
-        auto* label = makeMutedLabel(text, 16);
+        auto* label = makeMutedLabel(text, 14);
         label->setWidth(30);
+        label->setHeight(22);
+        label->setCornerRadius(5);
+        label->setBorderThickness(1);
+        label->setBorderColor(uiPalette().text_muted);
+        label->setVerticalAlign(brls::VerticalAlign::CENTER);
         label->setHorizontalAlign(brls::HorizontalAlign::CENTER);
         cloud_toolbar_->addView(label);
     };
@@ -367,7 +381,50 @@ brls::View* MainActivity::createContentView() {
             status_->setText(brls::getStr("lunarnx/main/mock_ready"));
         }
     }
-    return makeAppFrame("Xbox", workspace);
+    auto* frame = makeAppFrame("Xbox", workspace);
+    installCloudFrameViews(frame);
+    return frame;
+}
+
+void MainActivity::installCloudFrameViews(brls::AppletFrame* frame) {
+    // Keep the native battery, clock and context-sensitive action hints. Use
+    // the existing rows so that both rows of games still fit at 720p.
+    auto attach = [this](brls::View* view) {
+        view->setVisibility(brls::Visibility::GONE);
+        cloud_frame_views_.push_back(view);
+    };
+    auto* header = frame->getHeader();
+    auto* title = header->getView("brls/applet_frame/title_label");
+    if (title && title->getParent()) {
+        auto* logo = new brls::Image();
+        logo->setWidth(32);
+        logo->setHeight(32);
+        logo->setMarginTop(13);
+        logo->setMarginRight(13);
+        logo->setCornerRadius(16);
+        logo->setImageFromRes("img/platform/xbox.png");
+        attach(logo);
+        title->getParent()->addView(logo, 0);
+    }
+    auto* hints = dynamic_cast<brls::Box*>(header->getView("brls/applet_frame/hint_box"));
+    if (hints) {
+        auto* brand = new brls::Box(brls::Axis::ROW);
+        brand->setAlignItems(brls::AlignItems::CENTER);
+        brand->addView(makeMutedLabel("Lunar", 18));
+        auto* suffix = makeMutedLabel("NX", 18);
+        suffix->setTextColor(uiPalette().accent);
+        brand->addView(suffix);
+        attach(brand);
+        hints->addView(brand);
+    }
+    auto* clock = frame->getFooter()->getView("brls/hints/time");
+    if (clock && clock->getParent()) {
+        auto* help = makeMutedLabel(brls::getStr("lunarnx/main/cloud_navigation_hint"), 16);
+        help->setMarginLeft(28);
+        help->setSingleLine(true);
+        attach(help);
+        clock->getParent()->addView(help);
+    }
 }
 
 void MainActivity::onResume() {
@@ -466,6 +523,7 @@ void MainActivity::refreshCurrentSource() {
         if (fetching_cloud_->exchange(true)) return;
 
         content_title_->setText(brls::getStr("lunarnx/common/xbox_cloud_gaming"));
+        cloud_count_->setText("");
         if (status_) status_->setText(brls::getStr("lunarnx/main/loading_cloud"));
         setFetchControlsEnabled(false);
         setListLoading(
@@ -875,6 +933,11 @@ void MainActivity::setStreamSource(StreamSource source) {
     signout_pending_ = false;
     stream_source_ = source;
     const bool cloud = source == StreamSource::Cloud;
+    for (auto* view : cloud_frame_views_) {
+        view->setVisibility(cloud ? brls::Visibility::VISIBLE : brls::Visibility::GONE);
+    }
+    cloud_count_->setVisibility(cloud ? brls::Visibility::VISIBLE : brls::Visibility::GONE);
+    cloud_count_->setText("");
     content_root_->setPadding(cloud ? 4 : 24, 42, cloud ? 0 : 32, 42);
     content_header_->setHeight(cloud ? 50 : 68);
     console_list_->setMarginBottom(cloud ? 0 : 18);
@@ -952,7 +1015,8 @@ void MainActivity::updateRefreshButtonLabel() {
         if (stream_source_ == StreamSource::Cloud) {
             styleSecondaryButton(refresh_btn_);
             compactButton(refresh_btn_, 154);
-            refresh_btn_->setText("X   " + brls::getStr("lunarnx/main/refresh_library"));
+            refresh_btn_->setText(brls::Hint::getKeyIcon(brls::ControllerButton::BUTTON_X) +
+                                  "  " + brls::getStr("lunarnx/main/refresh_library"));
         } else {
             stylePrimaryButton(refresh_btn_);
             refresh_btn_->setWidth(brls::View::AUTO);
@@ -977,13 +1041,17 @@ void MainActivity::updateRefreshButtonLabel() {
 
 void MainActivity::updateCloudSearchButtonLabel() {
     if (!cloud_search_btn_) return;
+    const bool searching = stream_source_ == StreamSource::Cloud && !cloud_search_query_.empty();
+    workspace_->updateActionHint(brls::ControllerButton::BUTTON_B, brls::getStr(
+        searching ? "lunarnx/main/clear_cloud_search" : "lunarnx/common/back"));
     if (stream_source_ != StreamSource::Cloud) {
         cloud_search_btn_->setVisibility(brls::Visibility::GONE);
         return;
     }
     cloud_search_btn_->setVisibility(brls::Visibility::VISIBLE);
     compactButton(cloud_search_btn_, 226);
-    cloud_search_btn_->setText("Y   " + (cloud_search_query_.empty()
+    cloud_search_btn_->setText(brls::Hint::getKeyIcon(brls::ControllerButton::BUTTON_Y) +
+        "  " + (cloud_search_query_.empty()
         ? brls::getStr("lunarnx/main/search_library")
         : brls::getStr("lunarnx/main/search_query", shortQuery(cloud_search_query_))));
 }
@@ -1103,8 +1171,8 @@ void MainActivity::renderCloudPage() {
     const bool searching = !cloud_search_query_.empty();
     const auto heading = brls::getStr(searching
         ? "lunarnx/main/search_results" : "lunarnx/common/xbox_cloud_gaming");
-    content_title_->setText(brls::getStr("lunarnx/main/cloud_heading", heading,
-                                         cloud_model_.total_matches));
+    content_title_->setText(heading);
+    cloud_count_->setText(brls::getStr("lunarnx/main/cloud_count", cloud_model_.total_matches));
     if (status_) status_->setText("");
     if (!cloud_page_.count) {
         setConsoleListMessage(searching

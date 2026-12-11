@@ -29,6 +29,9 @@ private:
     std::shared_ptr<std::atomic<bool>> fetching_consoles_ = std::make_shared<std::atomic<bool>>(false);
     std::shared_ptr<std::atomic<bool>> fetching_cloud_ = std::make_shared<std::atomic<bool>>(false);
     brls::Label* gamer_tag_ = nullptr;
+    brls::Box* workspace_ = nullptr;
+    std::vector<brls::View*> cloud_frame_views_;
+    brls::Label* cloud_count_ = nullptr;
     brls::ScrollingFrame* scroll_frame_ = nullptr;
     brls::Box* content_root_ = nullptr;
     brls::Box* content_header_ = nullptr;
@@ -83,6 +86,7 @@ private:
     void startConsoleStream(const std::string& server_id, const std::string& console_name);
     void startCloudTitleStream(const std::string& title_id, const std::string& title_name);
     void installStateCallback();
+    void installCloudFrameViews(brls::AppletFrame* frame);
     void refreshConsoles();
     void rebuildCloudList();
     void prepareConsoleListForReplacement(brls::View* preferred_focus = nullptr);

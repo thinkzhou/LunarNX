@@ -1,6 +1,7 @@
 #ifdef __SWITCH__
 #include "cloud_game_card.h"
 #include "ui_style.h"
+#include <borealis/core/touch/tap_gesture.hpp>
 
 #include <utility>
 
@@ -43,11 +44,12 @@ CloudGameCard::CloudGameCard(const api::CloudTitle& title,
     caption_->setCornerRadius(6);
     addView(caption_);
 
-    updateTitle(title, poster_batch);
     registerClickAction([this, on_select = std::move(on_select)](brls::View*) {
         if (on_select) on_select(title_);
         return true;
     });
+    addGestureRecognizer(new brls::TapGestureRecognizer(this));
+    updateTitle(title, poster_batch);
     updateChrome(false);
 }
 
@@ -55,11 +57,20 @@ void CloudGameCard::updateTitle(const api::CloudTitle& title,
                                 PosterLoader::BatchId poster_batch) {
     const bool load = !title.image_url.empty() &&
         (batch_ != poster_batch || title.image_url != title_.image_url);
+    const bool action_changed = title_.title_id.empty() != title.title_id.empty();
     title_ = title;
     batch_ = poster_batch;
-    caption_->setText(title_.name.empty() ? title_.title_id : title_.name);
+    caption_->setText(!title_.name.empty() ? title_.name :
+        (title_.title_id.empty() ? title_.product_id : title_.title_id));
+    updateActionHint(brls::ControllerButton::BUTTON_A, brls::getStr(
+        title_.title_id.empty() ? "lunarnx/common/confirm" : "lunarnx/common/play"));
     if (load) PosterLoader::instance().load(image_, title_.image_url, poster_batch);
-    if (isFocused() && on_focus_) on_focus_(title_);
+    if (isFocused()) {
+        // Borealis copies action text into the footer on focus changes. A
+        // metadata response can enable launch without moving focus.
+        if (action_changed) brls::Application::getGlobalHintsUpdateEvent()->fire();
+        if (on_focus_) on_focus_(title_);
+    }
 }
 
 void CloudGameCard::onFocusGained() {

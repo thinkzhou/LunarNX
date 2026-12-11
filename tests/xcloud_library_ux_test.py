@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import json
 from pathlib import Path
 
 
@@ -88,6 +89,20 @@ def main() -> None:
     require("new CloudGameCard" in main_source and
             "PosterLoader::instance().load" in cloud_card,
             "cloud cards must own bounded poster loading")
+    require("new brls::TapGestureRecognizer(this)" in cloud_card and
+            "registerClickAction" in cloud_card and
+            '"lunarnx/common/play"' in cloud_card,
+            "touch and A must use the same cloud card action")
+    require('"lunarnx/main/clear_cloud_search"' in main_source and
+            "workspace_->updateActionHint(brls::ControllerButton::BUTTON_B" in main_source,
+            "B must describe clearing the active search")
+    for language in ("en-US", "zh-Hans", "zh-Hant"):
+        labels = json.loads(read(f"romfs/i18n/{language}/lunarnx.json"))["main"]
+        require(labels["clear_cloud_search"].strip() and
+                "L/R" in labels["cloud_navigation_hint"] and
+                "ZL/ZR" in labels["cloud_navigation_hint"] and
+                "123" in labels["cloud_count"].format(123),
+                f"missing cloud navigation or count in {language}")
     require('setImageFromRes("img/platform/xbox.png")' in cloud_card,
             "cloud cards must retain an Xbox placeholder when cover loading fails")
     require("image_->setWidth(132)" in cloud_card and
