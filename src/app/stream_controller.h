@@ -50,6 +50,8 @@ public:
     std::string getConsoleFetchError() const;
     bool hasCloudAccess() const;
     bool restoreCloudTitlesFromCache();
+    bool hasCloudTitles() const;
+    bool cloudLibraryPartial() const;
     bool loadConsoleCache();
     bool fetchCloudTitles(bool force_refresh = false);
     std::vector<api::CloudTitle> getCloudTitles() const;          // full library
@@ -145,6 +147,7 @@ private:
     std::vector<api::CloudTitle> cloud_titles_;
     std::vector<api::CloudTitle> recent_cloud_titles_;
     std::vector<api::CloudTitle> new_cloud_titles_;
+    bool cloud_library_partial_ = false;
     bool loadCloudLibraryCache(bool allow_stale = false);
     void saveCloudLibraryCache() const;
     void saveConsoleCache() const;

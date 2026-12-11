@@ -34,11 +34,17 @@ public:
                      CancelCallback cancel = {});
 
     void setDefaultHeader(const std::string& key, const std::string& value);
+    // Per-client cap on the decoded response body. Default is unlimited.
+    void setResponseLimitBytes(std::size_t bytes) {
+        std::lock_guard<std::timed_mutex> lock(mutex_);
+        response_limit_ = bytes;
+    }
 
 private:
     std::map<std::string, std::string> default_headers_;
     void* curl_handle_ = nullptr;
     std::string body_buf_;
+    std::size_t response_limit_ = std::string::npos;
     std::map<std::string, std::string> resp_headers_;
     std::timed_mutex mutex_;
 

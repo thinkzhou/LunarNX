@@ -182,6 +182,7 @@
   "badge_new": "新增",
   "show_more_games": "下一頁（剩餘 {0} 款）",
   "library_loaded": "xCloud 遊戲庫已載入。",
+  "cloud_partial": "僅載入部分遊戲。按 X 重新取得完整目錄。",
   "cloud_cache_loaded": "已載入快取的 xCloud 遊戲庫。如需最新目錄，請選擇「重新整理遊戲庫」。",
   "cloud_cache_refresh_failed": "重新整理失敗，目前繼續顯示快取的 xCloud 遊戲庫。",
   "no_cloud_found": "未找到雲端遊戲。按 X 重新載入。",

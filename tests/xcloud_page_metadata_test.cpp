@@ -2,6 +2,7 @@
 // cc -c lib/cJSON.c -o /tmp/lunar-cJSON.o
 // c++ -std=c++17 -Ilib tests/xcloud_page_metadata_test.cpp src/api/xbox_api_client.cpp /tmp/lunar-cJSON.o -o /tmp/xcloud-page && /tmp/xcloud-page
 #include "../src/api/xbox_api_client.h"
+#include "../src/app/cloud_library_cache.h"
 
 #include <cassert>
 #include <cstdlib>
@@ -13,7 +14,9 @@ using lunar::api::XboxApiClient;
 namespace {
 
 using Headers = std::map<std::string, std::string>;
-int posts = 0;
+int posts = 0, gets = 0;
+bool interrupted = false;
+std::string new_ids = "[]";
 std::string request;
 std::string endpoint;
 Headers headers;
@@ -31,16 +34,18 @@ namespace lunar::api {
 HttpClient::HttpClient() = default;
 HttpClient::~HttpClient() = default;
 HttpResponse HttpClient::get(const std::string& url, const Headers&, CancelCallback) {
+    ++gets;
     assert(!library.empty());
     HttpResponse result;
     result.status_code = 200;
     if (url == "http://mock/v2/titles") {
         result.body = library;
+        result.network_error = interrupted;
     } else if (url == "http://mock/v2/titles/mru?mr=25") {
         result.body = R"([{"titleId":"first","productId":"shared"}])";
     } else {
         assert(url.find("http://mock/sigls/") == 0);
-        result.body = "[]";
+        result.body = new_ids;
     }
     return result;
 }
@@ -131,7 +136,11 @@ int main() {
     api.setBaseUrl("http://mock");
     api.setCatalogBaseUrl("http://mock");
     std::vector<CloudTitle> recent;
-    const auto all = api.getHydratedCloudLibrary(&recent);
+    new_ids = R"([{"id":"UNRELATED-SKU"},{"id":"ITEM78"}])";
+    bool complete_library = false;
+    const auto all = api.getHydratedCloudLibrary(&recent, nullptr, {}, &complete_library);
+    assert(complete_library && gets == 3);
+    assert(request.find("UNRELATED-SKU") == std::string::npos);
     assert(posts == 4 && all.size() == 84);
     assert(request.find("\"ITEM78\"") != std::string::npos);
     assert(request.find("\"ITEM79\"") == std::string::npos);
@@ -139,6 +148,38 @@ int main() {
     assert(all[0].title_id != all[1].title_id);
     assert(recent.size() == 1 && recent.front().title_id == "first");
     assert(recent.front().is_recent && recent.front().name == "Example");
+
+    // On refresh, a damaged response must not replace a complete snapshot,
+    // or cause a chain of MRU/feed/store requests whose results will be discarded.
+    const auto full_body = library;
+    for (const auto& payload : {full_body.substr(0, full_body.size() - 5), std::string("[]"), full_body}) {
+        interrupted = payload == full_body;
+        library = payload;
+        const int before = gets + posts;
+        auto rejected = api.getHydratedCloudLibrary(&recent, nullptr, {}, &complete_library, true);
+        assert(!complete_library && rejected.empty() && recent.empty() && gets + posts == before + 1);
+        auto temporary = api.getHydratedCloudLibrary(&recent, nullptr, {}, &complete_library);
+        assert(!complete_library && !temporary.empty());
+    }
+    const int before = gets + posts;
+    assert(api.getHydratedCloudLibrary(nullptr, nullptr, [] { return true; }).empty());
+    assert(gets + posts == before);
+
+    namespace cache = lunar::app::cloud_cache;
+    cJSON* root = cJSON_CreateObject();
+    const auto owner = cache::ownerKey("test-account");
+    assert(!cache::belongsTo(root, owner));
+    cJSON_AddStringToObject(root, "owner", owner.c_str());
+    assert(cache::belongsTo(root, owner) && !cache::belongsTo(root, cache::ownerKey("other")));
+    assert(!cache::belongsTo(root, cache::ownerKey("")));
+    cJSON* items = cJSON_AddArrayToObject(root, "library");
+    cache::appendCloudTitleJson(items, complete);
+    cache::appendCloudTitleJson(items, {"", "P2", "P2", "", ""});
+    cache::appendCloudTitleJson(items, {});
+    const auto restored = cache::parseCloudTitleArray(items);
+    assert(restored.size() == 2 && restored[1].product_id == "P2");
+    assert(restored[1].title_id.empty() && XboxApiClient::needsCloudMetadata(restored[1]));
+    cJSON_Delete(root);
 
     std::cout << "xCloud page metadata tests passed\n";
 }

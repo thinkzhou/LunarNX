@@ -15,6 +15,7 @@
 #include <iomanip>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -44,6 +45,9 @@ std::mutex g_mutex;
 std::condition_variable g_worker_idle;
 std::deque<PosterJob> g_queue;
 bool g_running = false;
+// The UI owns this lock, even while the worker fetches the bytes. Batches
+// or shutdown can release it without waiting for another brls::sync tick.
+brls::Image* g_active_image = nullptr;
 std::atomic<bool> g_shutting_down{false};
 std::atomic<uint32_t> g_seq{0};
 PosterLoader::BatchId g_batch = 0;
@@ -61,8 +65,10 @@ struct CachedPoster {
 std::unordered_map<std::string, CachedPoster> g_memory_cache;
 size_t g_memory_cache_bytes = 0;
 uint64_t g_cache_access = 0;
-bool g_disk_cache_pruned = false;
-size_t g_disk_cache_writes = 0;
+// Only the serial worker writes covers. Account bytes conservatively between
+// scans (overwrites or corrupt-file removal can only lower the real total).
+std::optional<uint64_t> g_disk_cache_bytes;
+bool isBatchCurrent(PosterLoader::BatchId batch);
 
 std::string hashPosterUrl(const std::string& url) {
     uint64_t hash = 1469598103934665603ULL;
@@ -119,54 +125,70 @@ std::shared_ptr<const std::string> readDiskPoster(const std::string& url) {
     return std::make_shared<const std::string>(std::move(bytes));
 }
 
-void pruneDiskPosterCache() {
-#ifdef __SWITCH__
-    if (g_disk_cache_pruned && g_disk_cache_writes % 32 != 0) return;
-    g_disk_cache_pruned = true;
+bool reserveDiskPosterSpace(size_t incoming, PosterLoader::BatchId batch) {
+    if (g_disk_cache_bytes && *g_disk_cache_bytes + incoming <= kPosterDiskCacheLimit)
+        return true;
+    ensurePosterCacheDirectory();
     DIR* directory = opendir(lunar::get_cover_cache_dir());
-    if (!directory) return;
-    struct Entry { std::string path; size_t size; time_t modified; };
+    if (!directory) return false;
+    struct Entry { std::string path; uint64_t size; time_t modified; };
     std::vector<Entry> entries;
-    size_t total = 0;
+    uint64_t total = 0;
+    bool complete = true;
     while (auto* item = readdir(directory)) {
         if (item->d_name[0] == '.') continue;
+        if (!isBatchCurrent(batch)) {
+            complete = false;
+            break;
+        }
         const std::string path = std::string(lunar::get_cover_cache_dir()) + "/" + item->d_name;
         struct stat info {};
-        if (::stat(path.c_str(), &info) != 0 || !S_ISREG(info.st_mode)) continue;
-        const size_t size = static_cast<size_t>(info.st_size);
+        if (::stat(path.c_str(), &info) != 0) {
+            complete = false;
+            break;
+        }
+        if (!S_ISREG(info.st_mode)) continue;
+        const auto size = static_cast<uint64_t>(info.st_size);
         entries.push_back({path, size, info.st_mtime});
         total += size;
     }
     closedir(directory);
-    if (total <= kPosterDiskCacheLimit) return;
-    std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) {
-        return a.modified < b.modified;
-    });
-    for (const auto& entry : entries) {
-        if (total <= kPosterDiskCacheTrimTarget) break;
-        if (std::remove(entry.path.c_str()) == 0) total -= entry.size;
+    if (!complete) return false;
+    if (total + incoming > kPosterDiskCacheLimit) {
+        std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) {
+            return a.modified < b.modified;
+        });
+        for (const auto& entry : entries) {
+            if (total <= kPosterDiskCacheTrimTarget) break;
+            if (!isBatchCurrent(batch)) return false;
+            if (std::remove(entry.path.c_str()) == 0) total -= entry.size;
+        }
     }
-#endif
+    g_disk_cache_bytes = total;
+    return total + incoming <= kPosterDiskCacheLimit;
 }
 
-void writeDiskPoster(const std::string& url, const std::string& bytes) {
-    if (!hasImageSignature(bytes)) return;
-    ensurePosterCacheDirectory();
-    ++g_disk_cache_writes;
-    pruneDiskPosterCache();
+void writeDiskPoster(const std::string& url, const std::string& bytes,
+                     PosterLoader::BatchId batch) {
+    if (!reserveDiskPosterSpace(bytes.size(), batch) || !isBatchCurrent(batch)) return;
     const std::string path = cachedPosterPath(url);
     const std::string temporary = path + ".tmp";
     std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
-    if (!output) return;
+    if (!output) {
+        g_disk_cache_bytes.reset();
+        return;
+    }
     output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
     output.close();
-    if (!output.good()) {
+    if (!output.good() || !isBatchCurrent(batch)) {
         std::remove(temporary.c_str());
         return;
     }
     std::remove(path.c_str());
     if (std::rename(temporary.c_str(), path.c_str()) != 0) {
         std::remove(temporary.c_str());
+    } else {
+        *g_disk_cache_bytes += bytes.size();
     }
 }
 
@@ -217,17 +239,21 @@ void replacePosterTexture(brls::Image* image,
                           const std::shared_ptr<const std::string>& bytes) {
     if (!image || !bytes || bytes->empty()) return;
 
-    // Resource placeholders belong to Borealis' shared TextureCache. Keep the
-    // old texture non-owning while replacing it, then transfer ownership only
-    // if NanoVG actually created a distinct texture for this card.
+    // Borealis marks resource placeholders non-owning. Preserve the flag:
+    // innerSetImage frees a previous owned poster on success, and leaves
+    // both the previous texture and its ownership intact on decode failure.
+    const auto start = std::chrono::steady_clock::now();
     const int previous_texture = image->getTexture();
-    image->setFreeTexture(false);
     image->setImageFromMem(
         reinterpret_cast<const unsigned char*>(bytes->data()),
         static_cast<int>(bytes->size()));
     if (image->getTexture() != previous_texture) {
         image->setFreeTexture(true);
     }
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    lunar::diagnosticLog("xcloud-perf", "poster_apply_us=%lld bytes=%zu",
+        static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count()),
+        bytes->size());
 }
 
 void unlockJob(PosterJob& job) {
@@ -266,87 +292,65 @@ void markWorkerIdle() {
 }
 
 void runQueueWorker() {
+    // A warm page creates no HTTP client. Misses on the same worker can
+    // reuse curl's connection and DNS caches without sharing across threads.
+    std::optional<lunar::api::HttpClient> client;
     while (true) {
         PosterJob job;
         std::shared_ptr<const std::string> body;
-        std::string url;
         {
             std::lock_guard<std::mutex> lock(g_mutex);
             if (g_shutting_down.load() || g_queue.empty()) {
                 g_running = false;
                 g_worker_idle.notify_all();
-                lunar::diagnosticLog("poster", "queue worker idle");
                 return;
             }
             job = std::move(g_queue.front());
             g_queue.pop_front();
-            url = posterThumbnailUrl(job.url);
+            g_active_image = job.image;
+        }
+        const auto batch = job.batch;
+        const auto cancelled = [batch]() {
+            return g_shutting_down.load() || !isBatchCurrent(batch) ||
+                   lunar::platform::networkWorkersShuttingDown();
+        };
+        const auto url = posterThumbnailUrl(job.url);
+        {
+            std::lock_guard<std::mutex> lock(g_mutex);
             body = findCachedPosterLocked(url);
         }
-
-        if (!job.image || job.url.empty()) {
-            unlockJob(job);
-            continue;
-        }
-
-        auto* image = job.image;
-        const uint32_t seq = job.seq;
-        const auto batch = job.batch;
-        lunar::diagnosticLog("poster", "process seq=%u batch=%u cached=%d url=%s",
-                             seq, batch, body ? 1 : 0, url.c_str());
-
-        if (!body) {
-            lunar::diagnosticLog("poster", "download begin seq=%u", seq);
+        if (!body && !cancelled()) {
             body = readDiskPoster(url);
-            if (!body) {
-                lunar::api::HttpClient http;
-                auto resp = http.get(url, {{"Accept", "image/*"}}, []() {
-                    return g_shutting_down.load() ||
-                        lunar::platform::networkWorkersShuttingDown();
-                });
-                if (g_shutting_down.load() ||
-                    lunar::platform::networkWorkersShuttingDown()) {
-                    markWorkerIdle();
-                    return;
+            if (!body && !cancelled()) {
+                if (!client) client.emplace().setResponseLimitBytes(kMaximumPosterBytes);
+                auto& http = *client;
+                auto resp = http.get(url, {{"Accept", "image/*"}}, cancelled);
+                // A truncated or cancelled transfer can still carry HTTP 200.
+                if (!cancelled() && !resp.network_error && resp.status_code == 200 &&
+                    resp.body.size() <= kMaximumPosterBytes && hasImageSignature(resp.body)) {
+                    writeDiskPoster(url, resp.body, batch);
+                    body = std::make_shared<const std::string>(std::move(resp.body));
+                } else {
+                    lunar::diagnosticLog("poster", "download skipped seq=%u status=%d",
+                                         job.seq, resp.status_code);
                 }
-                if (resp.status_code != 200 || resp.body.empty()) {
-                    lunar::diagnosticLog("poster", "download fail seq=%u status=%d",
-                                         seq, resp.status_code);
-                    if (!runOnUiAndWait([image]() { image->ptrUnlock(); })) {
-                        markWorkerIdle();
-                        return;
-                    }
-                    continue;
-                }
-                if (resp.body.size() > kMaximumPosterBytes ||
-                    !hasImageSignature(resp.body)) {
-                    lunar::diagnosticLog("poster", "download invalid seq=%u bytes=%zu",
-                                         seq, resp.body.size());
-                    if (!runOnUiAndWait([image]() { image->ptrUnlock(); })) {
-                        markWorkerIdle();
-                        return;
-                    }
-                    continue;
-                }
-                writeDiskPoster(url, resp.body);
-                body = std::make_shared<const std::string>(std::move(resp.body));
             }
-            {
+            if (body && !cancelled()) {
                 std::lock_guard<std::mutex> lock(g_mutex);
                 cachePosterLocked(url, body);
             }
-            lunar::diagnosticLog("poster", "download ok seq=%u bytes=%zu", seq, body->size());
         }
 
-        if (!runOnUiAndWait([image, body, seq, batch]() {
-            if (isBatchCurrent(batch)) {
-                replacePosterTexture(image, body);
-                lunar::diagnosticLog("poster", "apply texture seq=%u tex=%d",
-                                     seq, image->getTexture());
-            } else {
-                lunar::diagnosticLog("poster", "skip stale seq=%u batch=%u",
-                                     seq, batch);
+        // beginBatch/shutdown already returned the active image lock on the UI.
+        if (!isBatchCurrent(batch)) continue;
+        if (!runOnUiAndWait([body, batch]() {
+            brls::Image* image;
+            {
+                std::lock_guard<std::mutex> lock(g_mutex);
+                image = std::exchange(g_active_image, nullptr);
             }
+            if (!image) return;
+            if (body && isBatchCurrent(batch)) replacePosterTexture(image, body);
             image->ptrUnlock();
         })) {
             markWorkerIdle();
@@ -396,6 +400,7 @@ PosterLoader::BatchId PosterLoader::beginBatch() {
         if (g_shutting_down.load()) return 0;
         batch = ++g_batch;
         if (batch == 0) batch = ++g_batch;
+        if (g_active_image) std::exchange(g_active_image, nullptr)->ptrUnlock();
         cancelled.swap(g_queue);
     }
 
@@ -428,8 +433,6 @@ void PosterLoader::load(brls::Image* view, const std::string& url, BatchId batch
             g_running = true;
             start_worker = true;
         }
-        lunar::diagnosticLog("poster", "enqueue seq=%u batch=%u q=%zu url=%s",
-                             seq, batch, g_queue.size(), url.c_str());
     }
     if (start_worker) startQueueWorker();
 }
@@ -440,6 +443,7 @@ void PosterLoader::clear(brls::Image* view) {
     std::deque<PosterJob> removed;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
+        if (g_active_image == view) std::exchange(g_active_image, nullptr)->ptrUnlock();
         std::deque<PosterJob> kept;
         while (!g_queue.empty()) {
             auto job = std::move(g_queue.front());
@@ -461,6 +465,7 @@ void PosterLoader::shutdown() {
         std::lock_guard<std::mutex> lock(g_mutex);
         g_shutting_down = true;
         ++g_batch;
+        if (g_active_image) std::exchange(g_active_image, nullptr)->ptrUnlock();
         cancelled.swap(g_queue);
     }
     // Wake a worker blocked waiting for its UI completion. During Borealis'

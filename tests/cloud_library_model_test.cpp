@@ -67,6 +67,31 @@ int main() {
         CloudLibrarySort::Title);
     assert(global.total_matches == 1 && global.items.front().title_id == "2");
 
+    // Normalized sort keys must keep ties stable and preserve displayed case.
+    auto mixed = std::vector<CloudTitle>{
+        title("idA", "星空 Game", "STUDIO"),
+        title("IDB", "星空 game", "Studio"),
+        title("IdA", "A duplicate", "Publisher"),
+        title("idC", "Other", "Abc"),
+    };
+    mixed[1].is_recent = true;
+    auto sorted = buildCloudLibraryViewModel(
+        mixed, {mixed[2]}, {}, "", CloudLibraryFilter::All, CloudLibrarySort::Publisher);
+    assert(sorted.total_matches == 3 && sorted.items[0].title_id == "idC");
+    assert(sorted.items[1].title_id == "idA" && sorted.items[1].name == "星空 Game");
+    assert(sorted.items[1].is_recent && sorted.items[2].is_recent);
+    assert(sorted.items[2].title_id == "IDB");
+    auto spanning = buildCloudLibraryViewModel(
+        mixed, {}, {}, "空 GAME studio", CloudLibraryFilter::New, CloudLibrarySort::Title, 0);
+    assert(spanning.total_matches == 2 && spanning.items.empty());
+    auto duplicate = buildCloudLibraryViewModel(
+        mixed, {}, {}, "duplicate", CloudLibraryFilter::Recent, CloudLibrarySort::Title);
+    assert(duplicate.total_matches == 1 && duplicate.items.front().title_id == "IdA");
+    auto flags = buildCloudLibraryViewModel(
+        mixed, {mixed[2]}, {}, "", CloudLibraryFilter::Recent, CloudLibrarySort::RecentFirst);
+    assert(flags.items.size() == 2 && flags.items[0].title_id == "idA");
+    assert(flags.items[1].title_id == "IDB");
+
     auto second_target = title("alt", "Other edition", "Studio");
     second_target.product_id = "1";
     auto by_id = buildCloudLibraryViewModel(

@@ -1,4 +1,5 @@
 #include "stream_controller.h"
+#include "cloud_library_cache.h"
 #include "xbox_ice_preferences.h"
 #include "../api/api_constants.h"
 
@@ -151,6 +152,7 @@ void StreamController::setPreferredGameLanguage(const std::string& locale) {
     const std::string normalized = locale.empty() ? "en-US" : locale;
     if (preferred_game_language_ == normalized) return;
     preferred_game_language_ = normalized;
+    cloud_library_partial_ = false;
     cloud_titles_.clear();
     recent_cloud_titles_.clear();
     new_cloud_titles_.clear();
@@ -218,6 +220,11 @@ void StreamController::signOut() {
         std::lock_guard<std::mutex> lock(stream_lifecycle_mutex_);
         mock_mode_ = false;
         consoles_.clear();
+        cloud_titles_.clear();
+        recent_cloud_titles_.clear();
+        new_cloud_titles_.clear();
+        cloud_library_partial_ = false;
+        last_cloud_title_error_.clear();
         last_console_error_.clear();
         last_stream_error_.clear();
         session_id_.clear();
@@ -227,6 +234,10 @@ void StreamController::signOut() {
     }
     std::remove(lunar::get_token_path());
     std::remove(lunar::get_xbox_console_cache_path());
+    const std::string cloud_path = lunar::get_cloud_library_cache_path();
+    std::remove(cloud_path.c_str());
+    std::remove((cloud_path + ".tmp").c_str());
+    std::remove((cloud_path + ".bak").c_str());
     std::remove(lunar::get_xbox_ice_preferences_path());
     setState(StreamState::Idle, "Signed out");
     signing_out_ = false;
@@ -381,7 +392,18 @@ bool StreamController::hasCloudAccess() const {
     return auth_ && auth_->hasCloudAccess();
 }
 
+bool StreamController::hasCloudTitles() const {
+    std::lock_guard<std::mutex> lock(stream_lifecycle_mutex_);
+    return !cloud_titles_.empty();
+}
+
+bool StreamController::cloudLibraryPartial() const {
+    std::lock_guard<std::mutex> lock(stream_lifecycle_mutex_);
+    return cloud_library_partial_ && !cloud_titles_.empty();
+}
+
 bool StreamController::restoreCloudTitlesFromCache() {
+    std::lock_guard<std::mutex> auth_lock(auth_operation_mutex_);
     if (!loadCloudLibraryCache(true)) return false;
 
     std::lock_guard<std::mutex> lock(stream_lifecycle_mutex_);
@@ -481,24 +503,23 @@ bool StreamController::fetchCloudTitles(bool force_refresh) {
     }
     } // !mock_mode
 
-    api->setCatalogLanguage(getPreferredGameLanguage());
+    const auto locale = getPreferredGameLanguage();
+    api->setCatalogLanguage(locale);
 
     std::vector<api::CloudTitle> recent;
     std::vector<api::CloudTitle> newly;
-    auto titles = api->getHydratedCloudLibrary(&recent, &newly, signout_requested);
+    bool complete = false;
+    const bool have_full_library = hasCloudTitles() && !cloudLibraryPartial();
+    auto titles = api->getHydratedCloudLibrary(&recent, &newly, signout_requested,
+                                             &complete, have_full_library);
     std::string api_error = api->getLastError();
-    if (titles.empty() && !mock_mode_.load()) {
-        // Prefer showing a cached library over a blank screen after timeout.
-        if (loadCloudLibraryCache(true)) {
+    // Keep the last complete library on timeout, including a salvaged JSON
+    // prefix or an MRU-only response. Never save those as the full catalog.
+    if (!complete && !mock_mode_.load() && !signout_requested()) {
+        if (have_full_library || loadCloudLibraryCache(true)) {
             std::lock_guard<std::mutex> lock(stream_lifecycle_mutex_);
-            if (!cloud_titles_.empty()) {
-                last_cloud_title_error_ =
-                    api_error.empty()
-                        ? "Showing cached xCloud library (live refresh timed out)."
-                        : ("Showing cached library. Live refresh failed: " + api_error);
-                lunar::diagnosticLog("stream-controller",
-                                     "Using cache after live fetch miss count=%zu",
-                                     cloud_titles_.size());
+            if (!cloud_titles_.empty() && preferred_game_language_ == locale) {
+                last_cloud_title_error_ = "Showing cached library after incomplete refresh.";
                 return true;
             }
         }
@@ -514,6 +535,8 @@ bool StreamController::fetchCloudTitles(bool force_refresh) {
 
     {
         std::lock_guard<std::mutex> lock(stream_lifecycle_mutex_);
+        if (preferred_game_language_ != locale) return false;
+        cloud_library_partial_ = !complete;
         cloud_titles_ = std::move(titles);
         recent_cloud_titles_ = std::move(recent);
         new_cloud_titles_ = std::move(newly);
@@ -529,7 +552,7 @@ bool StreamController::fetchCloudTitles(bool force_refresh) {
             return false;
         }
     }
-    saveCloudLibraryCache();
+    if (complete && !mock_mode_.load()) saveCloudLibraryCache();
     return true;
 }
 
@@ -592,49 +615,13 @@ bool writeCacheAtomically(const std::string& path, const char* data) {
     return true;
 }
 
-void appendCloudTitleJson(cJSON* arr, const api::CloudTitle& title) {
-    if (!arr) return;
-    cJSON* obj = cJSON_CreateObject();
-    if (!obj) return;
-    cJSON_AddStringToObject(obj, "title_id", title.title_id.c_str());
-    cJSON_AddStringToObject(obj, "product_id", title.product_id.c_str());
-    cJSON_AddStringToObject(obj, "name", title.name.c_str());
-    cJSON_AddStringToObject(obj, "image_url", title.image_url.c_str());
-    cJSON_AddStringToObject(obj, "publisher", title.publisher.c_str());
-    cJSON_AddBoolToObject(obj, "is_recent", title.is_recent);
-    cJSON_AddItemToArray(arr, obj);
-}
-
-std::vector<api::CloudTitle> parseCloudTitleArray(cJSON* arr) {
-    std::vector<api::CloudTitle> out;
-    if (!arr || !cJSON_IsArray(arr)) return out;
-    const int n = cJSON_GetArraySize(arr);
-    out.reserve(static_cast<size_t>(n));
-    for (int i = 0; i < n; ++i) {
-        cJSON* item = cJSON_GetArrayItem(arr, i);
-        if (!item) continue;
-        api::CloudTitle title;
-        cJSON* v;
-        if ((v = cJSON_GetObjectItem(item, "title_id")) && cJSON_IsString(v) && v->valuestring)
-            title.title_id = v->valuestring;
-        if ((v = cJSON_GetObjectItem(item, "product_id")) && cJSON_IsString(v) && v->valuestring)
-            title.product_id = v->valuestring;
-        if ((v = cJSON_GetObjectItem(item, "name")) && cJSON_IsString(v) && v->valuestring)
-            title.name = v->valuestring;
-        if ((v = cJSON_GetObjectItem(item, "image_url")) && cJSON_IsString(v) && v->valuestring)
-            title.image_url = v->valuestring;
-        if ((v = cJSON_GetObjectItem(item, "publisher")) && cJSON_IsString(v) && v->valuestring)
-            title.publisher = v->valuestring;
-        if ((v = cJSON_GetObjectItem(item, "is_recent")) && cJSON_IsBool(v))
-            title.is_recent = cJSON_IsTrue(v);
-        if (!title.title_id.empty()) out.push_back(std::move(title));
-    }
-    return out;
-}
-
 } // namespace
 
 bool StreamController::loadCloudLibraryCache(bool allow_stale) {
+    // Caller holds auth_operation_mutex_ across account lookup and disk I/O.
+    if (mock_mode_.load() || signing_out_.load() || !auth_) return false;
+    const auto owner = cloud_cache::ownerKey(auth_->getUserHash());
+    if (owner.empty()) return false;
     const std::string expected_locale = getPreferredGameLanguage();
     const char* path = lunar::get_cloud_library_cache_path();
     FILE* f = std::fopen(path, "rb");
@@ -656,7 +643,7 @@ bool StreamController::loadCloudLibraryCache(bool allow_stale) {
     cJSON* root = cJSON_Parse(content.c_str());
     if (!root) return false;
     cJSON* ts = cJSON_GetObjectItem(root, "cache_time_ms");
-    if (!ts || !cJSON_IsNumber(ts)) {
+    if (!cloud_cache::belongsTo(root, owner) || !ts || !cJSON_IsNumber(ts)) {
         cJSON_Delete(root);
         return false;
     }
@@ -682,13 +669,15 @@ bool StreamController::loadCloudLibraryCache(bool allow_stale) {
         return false;
     }
 
-    auto library = parseCloudTitleArray(cJSON_GetObjectItem(root, "library"));
-    auto recent = parseCloudTitleArray(cJSON_GetObjectItem(root, "recent"));
-    auto newly = parseCloudTitleArray(cJSON_GetObjectItem(root, "new_titles"));
+    auto library = cloud_cache::parseCloudTitleArray(cJSON_GetObjectItem(root, "library"));
+    auto recent = cloud_cache::parseCloudTitleArray(cJSON_GetObjectItem(root, "recent"));
+    auto newly = cloud_cache::parseCloudTitleArray(cJSON_GetObjectItem(root, "new_titles"));
     cJSON_Delete(root);
     if (library.empty()) return false;
 
     std::lock_guard<std::mutex> lock(stream_lifecycle_mutex_);
+    if (signing_out_.load() || preferred_game_language_ != expected_locale) return false;
+    cloud_library_partial_ = false;
     cloud_titles_ = std::move(library);
     recent_cloud_titles_ = std::move(recent);
     new_cloud_titles_ = std::move(newly);
@@ -700,12 +689,16 @@ bool StreamController::loadCloudLibraryCache(bool allow_stale) {
 }
 
 void StreamController::saveCloudLibraryCache() const {
+    if (mock_mode_.load() || !auth_ || signing_out_.load()) return;
+    const auto owner = cloud_cache::ownerKey(auth_->getUserHash());
+    if (owner.empty()) return;
     std::vector<api::CloudTitle> library;
     std::vector<api::CloudTitle> recent;
     std::vector<api::CloudTitle> newly;
     std::string locale;
     {
         std::lock_guard<std::mutex> lock(stream_lifecycle_mutex_);
+        if (cloud_library_partial_) return;
         library = cloud_titles_;
         recent = recent_cloud_titles_;
         newly = new_cloud_titles_;
@@ -719,6 +712,7 @@ void StreamController::saveCloudLibraryCache() const {
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch()).count());
     cJSON_AddNumberToObject(root, "cache_time_ms", now_ms);
+    cJSON_AddStringToObject(root, "owner", owner.c_str());
     cJSON_AddStringToObject(root, "locale", locale.c_str());
     cJSON* lib_arr = cJSON_CreateArray();
     cJSON* recent_arr = cJSON_CreateArray();
@@ -730,9 +724,9 @@ void StreamController::saveCloudLibraryCache() const {
         cJSON_Delete(root);
         return;
     }
-    for (const auto& t : library) appendCloudTitleJson(lib_arr, t);
-    for (const auto& t : recent) appendCloudTitleJson(recent_arr, t);
-    for (const auto& t : newly) appendCloudTitleJson(new_arr, t);
+    for (const auto& t : library) cloud_cache::appendCloudTitleJson(lib_arr, t);
+    for (const auto& t : recent) cloud_cache::appendCloudTitleJson(recent_arr, t);
+    for (const auto& t : newly) cloud_cache::appendCloudTitleJson(new_arr, t);
     cJSON_AddItemToObject(root, "library", lib_arr);
     cJSON_AddItemToObject(root, "recent", recent_arr);
     cJSON_AddItemToObject(root, "new_titles", new_arr);

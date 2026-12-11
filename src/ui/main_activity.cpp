@@ -495,6 +495,7 @@ void MainActivity::openStreamSettings() {
                 if (game_language_changed) {
                     cancelCloudMetadata();
                     cloud_metadata_.clear();
+                    cloud_retry_after_.clear();
                     cloud_page_ = {};
                     cloud_slot_ = 0;
                 }
@@ -506,7 +507,7 @@ void MainActivity::openStreamSettings() {
         brls::TransitionAnimation::NONE);
 }
 
-void MainActivity::refreshCurrentSource() {
+void MainActivity::refreshCurrentSource(bool prefer_cache) {
     signout_pending_ = false;
     if (fetching_cloud_->load() || fetching_consoles_->load()) return;
 
@@ -536,32 +537,55 @@ void MainActivity::refreshCurrentSource() {
         auto ctrl = ctrl_;
         auto fetching = fetching_cloud_;
         auto* self = this;
+        const auto requested_locale = ctrl->getPreferredGameLanguage();
+        const auto start = std::chrono::steady_clock::now();
         bool started = lunar::platform::startNetworkWorker(
-            "find-xcloud", [alive, ctrl, fetching, self]() {
-                bool ok = ctrl->fetchCloudTitles(true);
+            "find-xcloud", [alive, ctrl, fetching, self, prefer_cache, requested_locale, start]() {
+                // Even a warm SD cache can involve several thousand JSON records.
+                const bool cache_hit = prefer_cache && ctrl->restoreCloudTitlesFromCache();
+                if (!alive->load()) return;
+                const bool ok = cache_hit || ctrl->fetchCloudTitles(true);
                 std::string error = ctrl->getCloudTitleFetchError();
                 const bool used_cached_fallback = ok && !error.empty();
-                const bool restored_cache = !ok && ctrl->restoreCloudTitlesFromCache();
+                const bool restored_cache = !ok && !prefer_cache && ctrl->restoreCloudTitlesFromCache();
                 brls::sync([self, alive, fetching, ok, used_cached_fallback,
-                            restored_cache,
+                            restored_cache, cache_hit, requested_locale, start,
                             error = std::move(error)]() {
                     fetching->store(false);
                     if (!alive->load()) return;
                     self->setFetchControlsEnabled(true);
                     lunar::diagnosticLog("ui-main", "Find xCloud UI update ok=%s",
                                          ok ? "true" : "false");
-                    if (ok && !used_cached_fallback) self->cloud_metadata_.clear();
+                    if (self->ctrl_->getPreferredGameLanguage() != requested_locale) {
+                        if (self->stream_source_ == StreamSource::Cloud)
+                            self->refreshCurrentSource(true);
+                        return;
+                    }
+                    if (ok && !used_cached_fallback && !cache_hit) {
+                        self->cloud_metadata_.clear();
+                        self->cloud_retry_after_.clear();
+                    }
                     if (self->stream_source_ != StreamSource::Cloud) return;
                     if (ok || restored_cache) {
                         self->rebuildCloudList();
                         if (self->source_cloud_->isFocused() || self->refresh_btn_->isFocused()) {
                             self->focusCloudCard();
                         }
-                        if ((used_cached_fallback || restored_cache) &&
-                            self->status_) {
-                            self->status_->setText(brls::getStr(
-                                "lunarnx/main/cloud_cache_refresh_failed"));
+                        const bool partial = self->ctrl_->cloudLibraryPartial();
+                        if (self->status_) {
+                            if (partial) {
+                                self->status_->setText(brls::getStr("lunarnx/main/cloud_partial"));
+                            } else if (used_cached_fallback || restored_cache) {
+                                self->status_->setText(brls::getStr("lunarnx/main/cloud_cache_refresh_failed"));
+                            } else if (cache_hit) {
+                                self->status_->setText(brls::getStr("lunarnx/main/cloud_cache_loaded"));
+                            }
                         }
+                        const auto elapsed = std::chrono::steady_clock::now() - start;
+                        lunar::diagnosticLog("xcloud-perf",
+                            "cards_ready_ms=%lld cache=%d fallback=%d partial=%d",
+                            static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count()),
+                            cache_hit, used_cached_fallback || restored_cache, partial);
                     } else {
                         if (self->status_) {
                             self->status_->setText(
@@ -615,7 +639,12 @@ void MainActivity::refreshCurrentSource() {
                 fetching->store(false);
                 if (!alive->load()) return;
                 self->setFetchControlsEnabled(true);
-                if (self->stream_source_ != StreamSource::Xbox) return;
+                if (self->stream_source_ != StreamSource::Xbox) {
+                    // A source change while console discovery owned the worker
+                    // must still start the deferred cloud cache lookup.
+                    if (!self->ctrl_->hasCloudTitles()) self->refreshCurrentSource(true);
+                    return;
+                }
                 if (ok) {
                     self->refreshConsoles();
                 } else {
@@ -957,21 +986,13 @@ void MainActivity::setStreamSource(StreamSource source) {
                            brls::getStr("lunarnx/main/cloud_fetch_detail"));
             return;
         }
-        if (!ctrl_->getCloudTitles().empty()) {
+        if (ctrl_->hasCloudTitles()) {
             rebuildCloudList();
             focusCloudCard();
-            return;
-        }
-        if (ctrl_->restoreCloudTitlesFromCache()) {
-            rebuildCloudList();
-            focusCloudCard();
-            if (status_) {
-                status_->setText(brls::getStr("lunarnx/main/cloud_cache_loaded"));
-            }
             return;
         }
         if (ctrl_->hasCredentials() && !fetching_consoles_->load()) {
-            refreshCurrentSource();
+            refreshCurrentSource(true);
             return;
         }
         if (!ctrl_->hasCloudAccess()) {
@@ -1145,10 +1166,12 @@ void MainActivity::rebuildCloudList() {
     auto newly = ctrl_->getNewCloudTitles();
     // Store-only entries can gain a launch ID on the first visit. Resolve the
     // same identity in the category lists before matching them to the catalog.
-    for (auto* list : {&titles, &recent, &newly}) {
-        for (auto& title : *list) {
-            const auto it = cloud_metadata_.find(title.product_id);
-            if (it != cloud_metadata_.end()) applyCloudMetadata(title, it->second);
+    if (!cloud_metadata_.empty()) {
+        for (auto* list : {&titles, &recent, &newly}) {
+            for (auto& title : *list) {
+                const auto it = cloud_metadata_.find(title.product_id);
+                if (it != cloud_metadata_.end()) applyCloudMetadata(title, it->second);
+            }
         }
     }
     auto build = [&] {
@@ -1167,6 +1190,7 @@ void MainActivity::rebuildCloudList() {
 }
 
 void MainActivity::renderCloudPage() {
+    const auto mount_start = std::chrono::steady_clock::now();
     cloud_page_ = cloudPageFor(cloud_model_.items.size(), cloud_page_.index);
     const bool searching = !cloud_search_query_.empty();
     const auto heading = brls::getStr(searching
@@ -1226,6 +1250,10 @@ void MainActivity::renderCloudPage() {
         console_list_->addView(row);
     }
     wireVerticalGridNavigation(rows);
+    const auto mount = std::chrono::steady_clock::now() - mount_start;
+    lunar::diagnosticLog("xcloud-perf", "page=%zu cards=%zu mount_us=%lld",
+        cloud_page_.index + 1, cloud_cards_.size(),
+        static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(mount).count()));
     requestCloudMetadata();
 }
 
@@ -1239,9 +1267,12 @@ void MainActivity::requestCloudMetadata() {
         connecting_->load() || stream_source_ != StreamSource::Cloud || ctrl_->isMockMode() ||
         platform::networkWorkersShuttingDown()) return;
     std::vector<api::CloudTitle> missing;
+    const auto now = std::chrono::steady_clock::now();
     for (size_t i = cloud_page_.begin; i < cloud_page_.end; ++i) {
         const auto& title = cloud_model_.items[i];
-        if (api::XboxApiClient::needsCloudMetadata(title)) missing.push_back(title);
+        if (!api::XboxApiClient::needsCloudMetadata(title)) continue;
+        const auto retry = cloud_retry_after_.find(title.product_id);
+        if (retry == cloud_retry_after_.end() || retry->second <= now) missing.push_back(title);
     }
     if (missing.empty()) return;
 
@@ -1249,21 +1280,32 @@ void MainActivity::requestCloudMetadata() {
     const auto alive = alive_;
     const auto cancel = cloud_cancel_ = std::make_shared<std::atomic<bool>>(false);
     cloud_metadata_busy_ = true;
+    // Only one page job runs at a time. Keep a separate curl handle so a
+    // healthy connection survives page changes without locking the auth client.
     const bool started = platform::startNetworkWorker("cloud-page",
-        [this, alive, cancel, locale, page = std::move(missing)] {
+        [this, alive, cancel, locale, http = cloud_catalog_http_, page = std::move(missing)]() mutable {
             const auto stopped = [alive, cancel] {
                 return !alive->load() || cancel->load() || platform::networkWorkersShuttingDown();
             };
             std::vector<api::CloudTitle> updates;
+            const auto started_at = std::chrono::steady_clock::now();
             try {
-                updates = api::XboxApiClient::fetchCloudPageMetadata(page, locale, stopped);
+                if (!http) http = std::make_shared<api::HttpClient>();
+                updates = api::XboxApiClient::fetchCloudPageMetadataWithClient(
+                    *http, page, locale, stopped);
             } catch (...) {
                 lunar::diagnosticLog("ui-main", "cloud page lookup failed");
             }
             if (!alive->load() || platform::networkWorkersShuttingDown()) return;
-            brls::sync([this, alive, cancel, updates = std::move(updates)] {
+            const auto elapsed = std::chrono::steady_clock::now() - started_at;
+            lunar::diagnosticLog("xcloud-perf", "metadata_ms=%lld requested=%zu updated=%zu cancelled=%d",
+                static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count()),
+                page.size(), updates.size(), cancel->load());
+            brls::sync([this, alive, cancel, updates = std::move(updates), http,
+                        requested = std::move(page)] {
                 if (!alive->load()) return;
                 cloud_metadata_busy_ = false;
+                cloud_catalog_http_ = http;
                 if (cancel->load()) {
                     requestCloudMetadata();
                     return;
@@ -1278,6 +1320,16 @@ void MainActivity::requestCloudMetadata() {
                         applyCloudMetadata(title, update);
                         cloud_cards_[i]->updateTitle(title, cloud_poster_batch_);
                     }
+                }
+                // Avoid a request on every revisit for products that legitimately
+                // have no poster or failed to hydrate. Cancellations bypass this.
+                const auto retry = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+                for (const auto& title : requested) {
+                    const auto it = cloud_metadata_.find(title.product_id);
+                    if (it == cloud_metadata_.end() || api::XboxApiClient::needsCloudMetadata(it->second))
+                        cloud_retry_after_[title.product_id] = retry;
+                    else
+                        cloud_retry_after_.erase(title.product_id);
                 }
             });
         });

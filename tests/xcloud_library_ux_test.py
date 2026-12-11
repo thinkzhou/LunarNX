@@ -69,8 +69,23 @@ def main() -> None:
         main_source,
         "void MainActivity::setStreamSource",
         "void MainActivity::highlightStreamSource")
-    require("restoreCloudTitlesFromCache" in cloud_source_body,
-            "entering xCloud must restore the disk cache without networking")
+    fetch = method_body(main_source, "void MainActivity::refreshCurrentSource(",
+                        "void MainActivity::startConsoleStream(")
+    require("refreshCurrentSource(true)" in cloud_source_body and
+            "hasCloudTitles()" in cloud_source_body and
+            "restoreCloudTitlesFromCache" not in cloud_source_body and
+            0 <= fetch.find("startNetworkWorker(") <
+            fetch.find("prefer_cache && ctrl->restoreCloudTitlesFromCache()") <
+            fetch.find("cache_hit || ctrl->fetchCloudTitles(true)"),
+            "entering xCloud must try SD on a worker and skip the network on hit")
+    require("if (complete && !mock_mode_.load()) saveCloudLibraryCache()" in controller_source
+            and "cloud_cache::belongsTo" in controller_source and
+            "std::remove(cloud_path.c_str())" in controller_source,
+            "only complete account-owned libraries may persist across sessions")
+    require("fetchCloudPageMetadataWithClient" in main_source and
+            "cloud_catalog_http_ = http;" in main_source and
+            "cloud_retry_after_" in main_source,
+            "reuse a dedicated page client and back off after missing metadata")
     require("fetchCloudTitles(true)" in main_source,
             "Refresh Library must remain an explicit live refresh")
 
@@ -112,7 +127,7 @@ def main() -> None:
     require('setImageFromRes("img/platform/xbox.png");\n    image_->setFreeTexture(true)' not in cloud_card,
             "a card must not claim ownership of the shared Xbox placeholder texture")
     require("replacePosterTexture" in poster_source and
-            poster_source.find("image->setFreeTexture(false)") <
+            "image->setFreeTexture(false)" not in poster_source and
             poster_source.find("image->setImageFromMem") <
             poster_source.find("image->setFreeTexture(true)"),
             "poster replacement must preserve the shared placeholder before owning the new texture")

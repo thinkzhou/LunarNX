@@ -10,6 +10,7 @@
 #include <set>
 #include <cctype>
 #include <cstring>
+#include <unordered_map>
 
 namespace lunar::api {
 namespace {
@@ -988,14 +989,10 @@ std::string XboxApiClient::normalizeProductId(std::string id) {
     return id;
 }
 
-static std::string salvageCloudTitleJson(std::string body) {
-    if (body.empty()) return body;
-    if (cJSON* t = cJSON_Parse(body.c_str())) {
-        cJSON_Delete(t);
-        return body;
-    }
+// Only called after a failed parse. Never reparse a valid full catalog.
+static std::string salvageCloudTitleJson(const std::string& body) {
     const auto pos = body.rfind("},{");
-    if (pos == std::string::npos) return body;
+    if (pos == std::string::npos) return {};
     std::string cut = body.substr(0, pos + 1);
     int braces = 0, brackets = 0;
     for (char c : cut) {
@@ -1009,9 +1006,17 @@ static std::string salvageCloudTitleJson(std::string body) {
     return cut;
 }
 
-std::vector<CloudTitle> XboxApiClient::parseCloudTitleList(const std::string& body) {
+std::vector<CloudTitle> XboxApiClient::parseCloudTitleList(
+    const std::string& body, bool* repaired) {
     std::vector<CloudTitle> titles;
     cJSON* root = cJSON_Parse(body.c_str());
+    if (repaired) {
+        *repaired = !root;
+        if (!root) {
+            const auto prefix = salvageCloudTitleJson(body);
+            if (!prefix.empty()) root = cJSON_Parse(prefix.c_str());
+        }
+    }
     if (!root) return titles;
 
     cJSON* results = cJSON_GetObjectItem(root, "results");
@@ -1020,10 +1025,10 @@ std::vector<CloudTitle> XboxApiClient::parseCloudTitleList(const std::string& bo
         if (cJSON_IsArray(root)) results = root;
     }
     if (results && cJSON_IsArray(results)) {
-        const int count = cJSON_GetArraySize(results);
-        for (int i = 0; i < count; ++i) {
-            cJSON* item = cJSON_GetArrayItem(results, i);
-            if (!item) continue;
+        titles.reserve(static_cast<size_t>(cJSON_GetArraySize(results)));
+        // cJSON arrays are linked lists. Indexing each element is quadratic.
+        cJSON* item = nullptr;
+        cJSON_ArrayForEach(item, results) {
             CloudTitle title;
             title.title_id = jsonString(item, "titleId");
             if (title.title_id.empty()) title.title_id = jsonString(item, "TitleId");
@@ -1074,9 +1079,8 @@ std::vector<std::string> XboxApiClient::loadOfficialProductIds() const {
         if (!root) continue;
         cJSON* products = cJSON_GetObjectItem(root, "Products");
         if (products && cJSON_IsArray(products)) {
-            const int count = cJSON_GetArraySize(products);
-            for (int i = 0; i < count; ++i) {
-                cJSON* item = cJSON_GetArrayItem(products, i);
+            cJSON* item = nullptr;
+            cJSON_ArrayForEach(item, products) {
                 if (item && cJSON_IsString(item) && item->valuestring) {
                     ids.push_back(normalizeProductId(item->valuestring));
                 }
@@ -1100,6 +1104,13 @@ bool XboxApiClient::needsCloudMetadata(const CloudTitle& title) {
 std::vector<CloudTitle> XboxApiClient::fetchCloudPageMetadata(
     const std::vector<CloudTitle>& page, const std::string& locale,
     HttpClient::CancelCallback cancel, const std::string& catalog_base_url) {
+    HttpClient http;
+    return fetchCloudPageMetadataWithClient(http, page, locale, std::move(cancel), catalog_base_url);
+}
+
+std::vector<CloudTitle> XboxApiClient::fetchCloudPageMetadataWithClient(
+    HttpClient& http, const std::vector<CloudTitle>& page, const std::string& locale,
+    HttpClient::CancelCallback cancel, const std::string& catalog_base_url) {
     constexpr size_t kMaxPageProducts = 20;
     std::map<std::string, CloudTitle> requested;
     std::vector<std::string> ids;
@@ -1111,9 +1122,6 @@ std::vector<CloudTitle> XboxApiClient::fetchCloudPageMetadata(
     }
     if (ids.empty() || (cancel && cancel())) return {};
 
-    // The controller's client is also used by auth and streaming workers.
-    // A separate handle avoids sharing mutable state or blocking their requests.
-    HttpClient http;
     XboxApiClient catalog(http, {}, {}, {});
     catalog.setCatalogBaseUrl(catalog_base_url);
     catalog.setCatalogLanguage(locale);
@@ -1171,6 +1179,7 @@ std::vector<CloudTitle> XboxApiClient::hydrateCatalogProducts(
             "&hydration=RemoteLowJade0";
         auto resp = http_.post(url, body_str ? body_str : "{}", headers, cancel);
         free(body_str);
+        if (cancel && cancel()) return {};
         traceXboxResponse("catalog-products", url, resp);
 
         if (resp.status_code != 200 && resp.body.empty()) {
@@ -1268,7 +1277,8 @@ std::vector<CloudTitle> XboxApiClient::getRecentCloudTitles(HttpClient::CancelCa
     return titles;
 }
 
-std::vector<CloudTitle> XboxApiClient::getCloudTitles(HttpClient::CancelCallback cancel) {
+std::vector<CloudTitle> XboxApiClient::getCloudTitles(HttpClient::CancelCallback cancel, bool* complete) {
+    if (complete) *complete = false;
     last_error_.clear();
     std::string url = base_url_ + "/v2/titles";
     std::map<std::string, std::string> headers;
@@ -1279,14 +1289,17 @@ std::vector<CloudTitle> XboxApiClient::getCloudTitles(HttpClient::CancelCallback
     auto resp = http_.get(url, headers, cancel);
     traceXboxResponse("cloud-titles", url, resp);
 
-    std::string body = salvageCloudTitleJson(std::move(resp.body));
-    auto titles = parseCloudTitleList(body);
+    if (cancel && cancel()) return {};
+    bool repaired = false;
+    auto titles = parseCloudTitleList(resp.body, &repaired);
     if (!titles.empty()) {
-        if (resp.network_error) {
+        const bool full = !resp.network_error && !repaired && resp.status_code == 200;
+        if (complete) *complete = full;
+        if (!full) {
             lunar::diagnosticLog(
                 "xbox-api",
                 "Cloud titles partial body accepted count=%zu body_len=%zu status=%d err=%s",
-                titles.size(), body.size(), resp.status_code,
+                titles.size(), resp.body.size(), resp.status_code,
                 resp.error_message.c_str());
             last_error_.clear();
         }
@@ -1300,7 +1313,7 @@ std::vector<CloudTitle> XboxApiClient::getCloudTitles(HttpClient::CancelCallback
                "). Try again or use a more stable network.")
             : "Cloud titles request failed. HTTP " + std::to_string(resp.status_code) + ".";
         lunar::diagnosticLog("xbox-api", "Cloud titles failed status=%d body_len=%zu",
-                             resp.status_code, body.size());
+                             resp.status_code, resp.body.size());
         return {};
     }
     if (last_error_.empty()) {
@@ -1331,9 +1344,8 @@ std::vector<std::string> XboxApiClient::getNewCloudProductIds(HttpClient::Cancel
     if (!root) return ids;
     cJSON* arr = cJSON_IsArray(root) ? root : cJSON_GetObjectItem(root, "siglAttributes");
     if (arr && cJSON_IsArray(arr)) {
-        const int count = cJSON_GetArraySize(arr);
-        for (int i = 0; i < count; ++i) {
-            cJSON* item = cJSON_GetArrayItem(arr, i);
+        cJSON* item = nullptr;
+        cJSON_ArrayForEach(item, arr) {
             if (!item) continue;
             std::string id = jsonString(item, "id");
             if (id.empty()) id = jsonString(item, "productId");
@@ -1353,10 +1365,20 @@ std::vector<std::string> XboxApiClient::getNewCloudProductIds(HttpClient::Cancel
 std::vector<CloudTitle> XboxApiClient::getHydratedCloudLibrary(
     std::vector<CloudTitle>* recent_out,
     std::vector<CloudTitle>* new_out,
-    HttpClient::CancelCallback cancel) {
+    HttpClient::CancelCallback cancel, bool* complete, bool require_complete) {
     last_error_.clear();
-
-    auto v2_titles = getCloudTitles(cancel);
+    if (complete) *complete = false;
+    if (recent_out) recent_out->clear();
+    if (new_out) new_out->clear();
+    if (cancel && cancel()) return {};
+    const auto begin = lunar::diagnosticMonotonicMs();
+    bool full = false;
+    auto v2_titles = getCloudTitles(cancel, &full);
+    // An existing complete snapshot beats every fallback. Do not queue
+    // more HTTP requests after a failed refresh just to discard the result.
+    if (require_complete && !full) return {};
+    if (cancel && cancel()) return {};
+    const auto v2_end = lunar::diagnosticMonotonicMs();
     std::string library_error = last_error_;
     std::vector<CloudTitle> recent_raw;
     bool used_recent_fallback = false;
@@ -1376,22 +1398,21 @@ std::vector<CloudTitle> XboxApiClient::getHydratedCloudLibrary(
     } else {
         recent_raw = getRecentCloudTitles(cancel);
     }
+    if (cancel && cancel()) return {};
+    const auto mru_end = lunar::diagnosticMonotonicMs();
     auto new_ids = getNewCloudProductIds(cancel);
+    if (cancel && cancel()) return {};
+    const auto new_end = lunar::diagnosticMonotonicMs();
 
-    std::map<std::string, CloudTitle> v2_by_product;
-    std::vector<std::string> product_ids;
-    product_ids.reserve(v2_titles.size());
+    // Product IDs are normalized by parseCloudTitleList. A non-empty
+    // account list defines membership; external IDs cannot expand it.
+    std::unordered_map<std::string, const CloudTitle*> account;
+    account.reserve(v2_titles.size());
     for (const auto& title : v2_titles) {
-        if (title.product_id.empty()) continue;
-        const std::string key = normalizeProductId(title.product_id);
-        v2_by_product[key] = title;
-        product_ids.push_back(key);
+        if (!title.product_id.empty()) account[title.product_id] = &title;
     }
-
-    // Official product expansion is expensive on Switch/emulator networks.
-    // Only expand when the account library is still small.
     std::vector<std::string> official;
-    if (catalog_base_url_.empty() && !used_recent_fallback && product_ids.size() < 80) {
+    if (catalog_base_url_.empty() && v2_titles.empty()) {
         official = loadOfficialProductIds();
         if (official.empty()) {
             const std::string titles_url = constants::XSTREAMING_TITLES_JSON_URL;
@@ -1401,9 +1422,8 @@ std::vector<CloudTitle> XboxApiClient::getHydratedCloudLibrary(
                 if (root) {
                     cJSON* products = cJSON_GetObjectItem(root, "Products");
                     if (products && cJSON_IsArray(products)) {
-                        const int count = cJSON_GetArraySize(products);
-                        for (int i = 0; i < count; ++i) {
-                            cJSON* item = cJSON_GetArrayItem(products, i);
+                        cJSON* item = nullptr;
+                        cJSON_ArrayForEach(item, products) {
                             if (item && cJSON_IsString(item) && item->valuestring) {
                                 official.push_back(normalizeProductId(item->valuestring));
                             }
@@ -1413,42 +1433,34 @@ std::vector<CloudTitle> XboxApiClient::getHydratedCloudLibrary(
                 }
             }
         }
-        std::set<std::string> seen(product_ids.begin(), product_ids.end());
-        for (const auto& id : official) {
-            if (seen.insert(id).second) product_ids.push_back(id);
-        }
-    } else if (!used_recent_fallback && product_ids.size() >= 80) {
-        lunar::diagnosticLog("xbox-api",
-                             "Skipping official titles expansion; account library already large count=%zu",
-                             product_ids.size());
     }
+    if (cancel && cancel()) return {};
 
-    // Prioritize the cards the user sees first. One catalog request can hydrate
-    // up to 100 products, so recent, new, and the first library row fit in a
-    // bounded 80-title request without hydrating the complete 2k+ catalog.
+    // Prioritize recent and new account entries within one bounded request.
     constexpr size_t kMaxCatalogHydrate = 80;
     std::vector<std::string> hydrate_ids;
-    hydrate_ids.reserve(std::min(product_ids.size(), kMaxCatalogHydrate));
-    std::set<std::string> hydrate_seen;
+    hydrate_ids.reserve(kMaxCatalogHydrate);
+    std::map<std::string, CloudTitle> v2_by_product;
     auto append_hydrate_id = [&](const std::string& id) {
         if (hydrate_ids.size() >= kMaxCatalogHydrate || id.empty()) return;
-        const std::string normalized = normalizeProductId(id);
-        if (hydrate_seen.insert(normalized).second) {
-            hydrate_ids.push_back(normalized);
-        }
+        auto found = account.find(id);
+        if (!v2_titles.empty() && found == account.end()) return;
+        if (v2_by_product.find(id) != v2_by_product.end()) return;
+        if (found != account.end()) v2_by_product.emplace(id, *found->second);
+        else v2_by_product.try_emplace(id);
+        hydrate_ids.push_back(id);
     };
     for (const auto& title : recent_raw) append_hydrate_id(title.product_id);
     for (const auto& id : new_ids) append_hydrate_id(id);
-    for (const auto& id : product_ids) append_hydrate_id(id);
-    if (product_ids.size() > hydrate_ids.size()) {
-        lunar::diagnosticLog("xbox-api",
-                             "Prioritized catalog hydration count=%zu total=%zu recent=%zu new=%zu",
-                             hydrate_ids.size(), product_ids.size(),
-                             recent_raw.size(), new_ids.size());
+    for (const auto& title : v2_titles) {
+        if (hydrate_ids.size() == kMaxCatalogHydrate) break;
+        append_hydrate_id(title.product_id);
     }
+    for (const auto& id : official) append_hydrate_id(id);
 
-    std::vector<CloudTitle> hydrated =
-        hydrateCatalogProducts(hydrate_ids, v2_by_product, cancel);
+    auto hydrated = hydrateCatalogProducts(hydrate_ids, v2_by_product, cancel);
+    if (cancel && cancel()) return {};
+    const auto products_end = lunar::diagnosticMonotonicMs();
 
     std::map<std::string, CloudTitle> hydrated_by_product;
     std::map<std::string, CloudTitle> hydrated_by_title;
@@ -1464,9 +1476,9 @@ std::vector<CloudTitle> XboxApiClient::getHydratedCloudLibrary(
     std::vector<CloudTitle> library;
     library.reserve(std::max(v2_titles.size(), hydrated.size()));
     if (!v2_titles.empty()) {
-        for (auto title : v2_titles) {
+        for (auto& title : v2_titles) {
             if (!title.product_id.empty()) {
-                auto it = hydrated_by_product.find(normalizeProductId(title.product_id));
+                auto it = hydrated_by_product.find(title.product_id);
                 if (it != hydrated_by_product.end()) {
                     auto merged = it->second;
                     // Multiple v2 launch targets can share one catalog product.
@@ -1494,14 +1506,6 @@ std::vector<CloudTitle> XboxApiClient::getHydratedCloudLibrary(
         library = hydrated;
     }
 
-    if (library.empty() && !v2_titles.empty()) {
-        library = v2_titles;
-        last_error_.clear();
-        lunar::diagnosticLog("xbox-api",
-                             "Catalog hydration empty; falling back to raw titles count=%zu recent_fallback=%s",
-                             library.size(), used_recent_fallback ? "yes" : "no");
-    }
-
     std::sort(library.begin(), library.end(),
               [](const CloudTitle& a, const CloudTitle& b) { return a.name < b.name; });
     lunar::diagnosticLog("xbox-api",
@@ -1516,46 +1520,42 @@ std::vector<CloudTitle> XboxApiClient::getHydratedCloudLibrary(
         return library;
     }
 
+    // Index the final vector once for both categories. These pointers never
+    // outlive this function, and no sorting or growth occurs after indexing.
+    std::unordered_map<std::string, const CloudTitle*> by_product, by_title;
+    if (recent_out || new_out) {
+        by_product.reserve(library.size());
+        if (recent_out) by_title.reserve(library.size());
+        for (const auto& title : library) {
+            if (!title.product_id.empty()) by_product[title.product_id] = &title;
+            if (recent_out && !title.title_id.empty()) by_title[title.title_id] = &title;
+        }
+    }
     if (recent_out) {
-        recent_out->clear();
-        std::map<std::string, CloudTitle> by_product;
-        std::map<std::string, CloudTitle> by_title;
-        for (const auto& title : library) {
-            if (!title.product_id.empty()) by_product[normalizeProductId(title.product_id)] = title;
-            if (!title.title_id.empty()) by_title[title.title_id] = title;
-        }
         for (const auto& recent : recent_raw) {
-            CloudTitle resolved;
-            if (!recent.title_id.empty()) {
-                auto it = by_title.find(recent.title_id);
-                if (it != by_title.end()) resolved = it->second;
-            }
-            if (resolved.title_id.empty() && !recent.product_id.empty()) {
-                auto it = by_product.find(normalizeProductId(recent.product_id));
-                if (it != by_product.end()) resolved = it->second;
-            }
-            if (resolved.title_id.empty()) resolved = recent;
+            auto target = by_title.find(recent.title_id);
+            auto sku = by_product.find(recent.product_id);
+            auto resolved = target != by_title.end() ? *target->second :
+                (sku != by_product.end() ? *sku->second : recent);
             resolved.is_recent = true;
-            if (!resolved.title_id.empty()) recent_out->push_back(std::move(resolved));
+            recent_out->push_back(std::move(resolved));
         }
     }
-
     if (new_out) {
-        new_out->clear();
-        std::map<std::string, CloudTitle> by_product;
-        for (const auto& title : library) {
-            if (!title.product_id.empty()) by_product[normalizeProductId(title.product_id)] = title;
-        }
         for (const auto& id : new_ids) {
-            auto it = by_product.find(normalizeProductId(id));
-            if (it != by_product.end()) new_out->push_back(it->second);
+            auto it = by_product.find(id);
+            if (it != by_product.end()) new_out->push_back(*it->second);
         }
     }
-
-    lunar::diagnosticLog("xbox-api", "Hydrated cloud library count=%zu recent=%zu new=%zu",
-                         library.size(),
-                         recent_out ? recent_out->size() : 0,
-                         new_out ? new_out->size() : 0);
+    if (complete) *complete = full;
+    lunar::diagnosticLog("xcloud-perf",
+        "library=%zu complete=%d v2_ms=%llu mru_ms=%llu new_ms=%llu products_ms=%llu merge_ms=%llu",
+        library.size(), full ? 1 : 0,
+        static_cast<unsigned long long>(v2_end - begin),
+        static_cast<unsigned long long>(mru_end - v2_end),
+        static_cast<unsigned long long>(new_end - mru_end),
+        static_cast<unsigned long long>(products_end - new_end),
+        static_cast<unsigned long long>(lunar::diagnosticMonotonicMs() - products_end));
     return library;
 }
 

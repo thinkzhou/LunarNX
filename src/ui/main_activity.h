@@ -66,6 +66,8 @@ private:
     PosterLoader::BatchId cloud_poster_batch_ = 0;
     std::vector<CloudGameCard*> cloud_cards_;
     std::map<std::string, api::CloudTitle> cloud_metadata_;
+    std::map<std::string, std::chrono::steady_clock::time_point> cloud_retry_after_;
+    std::shared_ptr<api::HttpClient> cloud_catalog_http_;
     std::shared_ptr<std::atomic<bool>> cloud_cancel_;
     bool cloud_metadata_busy_ = false;
 
@@ -111,7 +113,7 @@ private:
     std::vector<brls::View*> cloudToolbarControls() const;
     void confirmSignOut();
     void resetToAuthActivity();
-    void refreshCurrentSource();
+    void refreshCurrentSource(bool prefer_cache = false);
     void openStreamSettings();
 };
 

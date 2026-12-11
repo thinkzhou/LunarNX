@@ -125,10 +125,18 @@ static void log_curl_result(CURL* curl, const char* method, const std::string& u
 }
 }
 
+struct ResponseSink {
+    std::string& body;
+    size_t limit;
+};
+
 static size_t write_callback(void* contents, size_t size, size_t nmemb, void* userp) {
-    auto* body = static_cast<std::string*>(userp);
-    size_t total = size * nmemb;
-    body->append(static_cast<const char*>(contents), total);
+    auto& sink = *static_cast<ResponseSink*>(userp);
+    // Check before appending, including chunked and decompressed responses.
+    // Returning a short count aborts the transfer with CURLE_WRITE_ERROR.
+    if (size && nmemb > (sink.limit - sink.body.size()) / size) return 0;
+    const size_t total = size * nmemb;
+    sink.body.append(static_cast<const char*>(contents), total);
     return total;
 }
 
@@ -180,7 +188,7 @@ static HttpResponse cancelledResponse(const char* method,
 }
 
 static void apply_common_options(CURL* curl, const std::string& url, struct curl_slist* hlist,
-                                 std::string* body, std::map<std::string, std::string>* headers,
+                                 ResponseSink* body, std::map<std::string, std::string>* headers,
                                  HttpClient::CancelCallback* cancel, char* error_buffer) {
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
     curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, error_buffer);
@@ -285,7 +293,8 @@ HttpResponse HttpClient::getImpl(const std::string& url,
     }
     curl_easy_reset(curl);
     lunar::diagnosticLog("http", "GET %s begin", diagnostic_url.c_str());
-    apply_common_options(curl, url, hlist, &body_buf_, &resp_headers_, &cancel, error_buffer);
+    ResponseSink sink{body_buf_, response_limit_};
+    apply_common_options(curl, url, hlist, &sink, &resp_headers_, &cancel, error_buffer);
 
     CURLcode res = curl_easy_perform(curl);
     const char* error_text = curl_error_text(res, error_buffer);
@@ -338,7 +347,8 @@ HttpResponse HttpClient::post(const std::string& url,
     }
     curl_easy_reset(curl);
     lunar::diagnosticLog("http", "POST %s begin body_len=%zu", url.c_str(), body.size());
-    apply_common_options(curl, url, hlist, &body_buf_, &resp_headers_, &cancel, error_buffer);
+    ResponseSink sink{body_buf_, response_limit_};
+    apply_common_options(curl, url, hlist, &sink, &resp_headers_, &cancel, error_buffer);
     curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body.c_str());
     curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(body.size()));
 
@@ -392,7 +402,8 @@ HttpResponse HttpClient::del(const std::string& url,
     }
     curl_easy_reset(curl);
     lunar::diagnosticLog("http", "DELETE %s begin", url.c_str());
-    apply_common_options(curl, url, hlist, &body_buf_, &resp_headers_, &cancel, error_buffer);
+    ResponseSink sink{body_buf_, response_limit_};
+    apply_common_options(curl, url, hlist, &sink, &resp_headers_, &cancel, error_buffer);
     curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, "DELETE");
 
     CURLcode res = curl_easy_perform(curl);

@@ -76,19 +76,26 @@ public:
 
     // Cloud title catalog (requires cloud base_url + cloud gsToken)
     std::vector<CloudTitle> getRecentCloudTitles(HttpClient::CancelCallback cancel = {});
-    std::vector<CloudTitle> getCloudTitles(HttpClient::CancelCallback cancel = {});
+    std::vector<CloudTitle> getCloudTitles(HttpClient::CancelCallback cancel = {},
+                                           bool* complete = nullptr);
     // XStreaming-aligned library: /v2/titles + official productIds + catalog hydration.
-    // recent_out optional: recent titles resolved against the full library.
+    // Only a complete /v2/titles result may replace the persistent library.
+    // A partial download or MRU fallback is still useful for temporary browsing.
     std::vector<CloudTitle> getHydratedCloudLibrary(
         std::vector<CloudTitle>* recent_out = nullptr,
         std::vector<CloudTitle>* new_out = nullptr,
-        HttpClient::CancelCallback cancel = {});
+        HttpClient::CancelCallback cancel = {}, bool* complete = nullptr,
+        bool require_complete = false);
     // product ids from Game Pass "new" sigls feed
     std::vector<std::string> getNewCloudProductIds(HttpClient::CancelCallback cancel = {});
 
     // Worker-only public catalog lookup. At most one request for 20 missing
     // products. Apply results by product_id, never by display name or position.
     // Does not use session credentials or change the account library.
+    // Reuse a dedicated, unauthenticated client across serialized page requests.
+    static std::vector<CloudTitle> fetchCloudPageMetadataWithClient(
+        HttpClient& http, const std::vector<CloudTitle>& page, const std::string& locale,
+        HttpClient::CancelCallback cancel = {}, const std::string& catalog_base_url = {});
     static bool needsCloudMetadata(const CloudTitle& title);
     static std::vector<CloudTitle> fetchCloudPageMetadata(
         const std::vector<CloudTitle>& page, const std::string& locale,
@@ -143,7 +150,7 @@ public:
 
 private:
     std::string sessionBasePath() const;
-    std::vector<CloudTitle> parseCloudTitleList(const std::string& body);
+    std::vector<CloudTitle> parseCloudTitleList(const std::string& body, bool* repaired = nullptr);
     std::vector<std::string> loadOfficialProductIds() const;
     std::vector<CloudTitle> hydrateCatalogProducts(
         const std::vector<std::string>& product_ids,

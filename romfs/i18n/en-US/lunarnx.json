@@ -182,6 +182,7 @@
   "badge_new": "New",
   "show_more_games": "Next page ({0} remaining)",
   "library_loaded": "xCloud library loaded.",
+  "cloud_partial": "Partial library. Press X to retry.",
   "cloud_cache_loaded": "Cached xCloud library loaded. Press Refresh library when you want the latest catalog.",
   "cloud_cache_refresh_failed": "Refresh failed. Showing the cached xCloud library.",
   "no_cloud_found": "No cloud games found. Press X to refresh.",
