@@ -1091,6 +1091,50 @@ std::vector<std::string> XboxApiClient::loadOfficialProductIds() const {
     return ids;
 }
 
+bool XboxApiClient::needsCloudMetadata(const CloudTitle& title) {
+    return !title.product_id.empty() &&
+           (title.title_id.empty() || title.image_url.empty() || title.name.empty() ||
+            title.name == title.title_id || title.name == title.product_id);
+}
+
+std::vector<CloudTitle> XboxApiClient::fetchCloudPageMetadata(
+    const std::vector<CloudTitle>& page, const std::string& locale,
+    HttpClient::CancelCallback cancel, const std::string& catalog_base_url) {
+    constexpr size_t kMaxPageProducts = 20;
+    std::map<std::string, CloudTitle> requested;
+    std::vector<std::string> ids;
+    for (const auto& title : page) {
+        if (!needsCloudMetadata(title)) continue;
+        auto id = normalizeProductId(title.product_id);
+        if (requested.emplace(id, title).second) ids.push_back(std::move(id));
+        if (ids.size() == kMaxPageProducts) break;
+    }
+    if (ids.empty() || (cancel && cancel())) return {};
+
+    // The controller's client is also used by auth and streaming workers.
+    // A separate handle avoids sharing mutable state or blocking their requests.
+    HttpClient http;
+    XboxApiClient catalog(http, {}, {}, {});
+    catalog.setCatalogBaseUrl(catalog_base_url);
+    catalog.setCatalogLanguage(locale);
+    auto products = catalog.hydrateCatalogProducts(ids, requested, cancel);
+    if (cancel && cancel()) return {};
+
+    std::vector<CloudTitle> updates;
+    for (auto& product : products) {
+        auto it = requested.find(product.product_id);
+        if (it == requested.end()) continue;
+        const auto& original = it->second;
+        if (product.name == original.name && product.image_url == original.image_url &&
+            product.publisher == original.publisher && product.title_id == original.title_id) {
+            continue;
+        }
+        product.product_id = original.product_id;
+        updates.push_back(std::move(product));
+    }
+    return updates;
+}
+
 std::vector<CloudTitle> XboxApiClient::hydrateCatalogProducts(
     const std::vector<std::string>& product_ids,
     const std::map<std::string, CloudTitle>& v2_by_product,
@@ -1173,9 +1217,12 @@ std::vector<CloudTitle> XboxApiClient::hydrateCatalogProducts(
 
                 auto it = v2_by_product.find(title.product_id);
                 if (it != v2_by_product.end()) {
-                    if (title.title_id.empty()) title.title_id = it->second.title_id;
+                    // The account's launch ID takes precedence over a store SKU.
+                    if (!it->second.title_id.empty()) title.title_id = it->second.title_id;
                     if (title.name.empty()) title.name = it->second.name;
                     if (title.image_url.empty()) title.image_url = it->second.image_url;
+                    if (title.publisher.empty()) title.publisher = it->second.publisher;
+                    title.is_recent = it->second.is_recent;
                 }
                 if (title.title_id.empty()) continue;
                 if (title.name.empty()) title.name = title.title_id;
@@ -1188,17 +1235,12 @@ std::vector<CloudTitle> XboxApiClient::hydrateCatalogProducts(
     std::sort(out.begin(), out.end(), [](const CloudTitle& a, const CloudTitle& b) {
         return a.name < b.name;
     });
-    // Dedupe by ProductTitle
-    std::vector<CloudTitle> deduped;
-    deduped.reserve(out.size());
-    for (auto& title : out) {
-        bool exists = false;
-        for (const auto& kept : deduped) {
-            if (kept.name == title.name) { exists = true; break; }
-        }
-        if (!exists) deduped.push_back(std::move(title));
-    }
-    return deduped;
+    // Distinct products can share a display name (editions, language variants).
+    std::set<std::string> seen;
+    out.erase(std::remove_if(out.begin(), out.end(), [&](const CloudTitle& title) {
+        return !seen.insert(title.product_id).second;
+    }), out.end());
+    return out;
 }
 
 std::vector<CloudTitle> XboxApiClient::getRecentCloudTitles(HttpClient::CancelCallback cancel) {
@@ -1427,7 +1469,8 @@ std::vector<CloudTitle> XboxApiClient::getHydratedCloudLibrary(
                 auto it = hydrated_by_product.find(normalizeProductId(title.product_id));
                 if (it != hydrated_by_product.end()) {
                     auto merged = it->second;
-                    if (merged.title_id.empty()) merged.title_id = title.title_id;
+                    // Multiple v2 launch targets can share one catalog product.
+                    if (!title.title_id.empty()) merged.title_id = title.title_id;
                     if (merged.name.empty()) merged.name = title.name;
                     title = std::move(merged);
                 }
@@ -1483,13 +1526,13 @@ std::vector<CloudTitle> XboxApiClient::getHydratedCloudLibrary(
         }
         for (const auto& recent : recent_raw) {
             CloudTitle resolved;
-            if (!recent.product_id.empty()) {
-                auto it = by_product.find(normalizeProductId(recent.product_id));
-                if (it != by_product.end()) resolved = it->second;
-            }
-            if (resolved.title_id.empty() && !recent.title_id.empty()) {
+            if (!recent.title_id.empty()) {
                 auto it = by_title.find(recent.title_id);
                 if (it != by_title.end()) resolved = it->second;
+            }
+            if (resolved.title_id.empty() && !recent.product_id.empty()) {
+                auto it = by_product.find(normalizeProductId(recent.product_id));
+                if (it != by_product.end()) resolved = it->second;
             }
             if (resolved.title_id.empty()) resolved = recent;
             resolved.is_recent = true;

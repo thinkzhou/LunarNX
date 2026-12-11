@@ -8,7 +8,6 @@
 #include "cloud_game_card.h"
 #include "cloud_library_model.h"
 #include "grid_navigation.h"
-#include "recycling_list.hpp"
 #include "../diagnostics.h"
 #include "../platform/network_worker.h"
 #include <utility>
@@ -16,35 +15,28 @@
 #include <functional>
 #include <algorithm>
 #include <cctype>
-#include <set>
 
 namespace lunar::ui {
 
 namespace {
 
-class CloudPageSentinel : public brls::Button {
-public:
-    explicit CloudPageSentinel(std::function<void()> action)
-        : action_(std::move(action)) {
-        setHeight(1);
-        setWidth(1);
-        setText("");
-    }
+void compactButton(brls::Button* button, float width) {
+    button->setPadding(0, 6, 0, 6);
+    button->setHeight(36);
+    button->setWidth(width);
+    button->setFontSize(16);
+}
 
-    void onFocusGained() override {
-        brls::Button::onFocusGained();
-        if (triggered_) return;
-        triggered_ = true;
-        auto action = action_;
-        brls::sync([action = std::move(action)]() {
-            if (action) action();
-        });
+std::string shortQuery(std::string query) {
+    // Reserve space in the header for wide glyphs. Keep the full query for IME.
+    size_t glyphs = 0;
+    for (size_t i = 0; i < query.size(); ++i) {
+        if ((static_cast<unsigned char>(query[i]) & 0xc0) != 0x80 && ++glyphs > 8) {
+            return query.substr(0, i) + "…";
+        }
     }
-
-private:
-    std::function<void()> action_;
-    bool triggered_ = false;
-};
+    return query;
+}
 
 std::string streamStateText(app::StreamState state, const std::string& info) {
     if (!info.empty()) return info;
@@ -90,9 +82,7 @@ MainActivity::MainActivity(std::shared_ptr<app::StreamController> ctrl) : ctrl_(
 MainActivity::~MainActivity() {
     alive_->store(false);
     PosterLoader::instance().beginBatch();
-    if (cloud_list_) {
-        cloud_list_->setDataSource(nullptr);
-    }
+    cancelCloudMetadata();
     if (connecting_->load()) {
         auto ctrl = ctrl_;
         lunar::platform::startNetworkWorker("stop-stream", [ctrl]() {
@@ -115,11 +105,7 @@ brls::View* MainActivity::createContentView() {
         [this](brls::View*) -> bool {
             if (stream_source_ == StreamSource::Cloud &&
                 !cloud_search_query_.empty()) {
-                cloud_search_query_.clear();
-                cloud_visible_limit_ = 20;
-                cloud_page_start_ = 0;
-                updateCloudSearchButtonLabel();
-                rebuildCloudList();
+                if (!fetching_cloud_->load()) setCloudQuery("");
                 return true;
             }
             brls::Application::popActivity(brls::TransitionAnimation::NONE);
@@ -129,31 +115,37 @@ brls::View* MainActivity::createContentView() {
         brls::ControllerButton::BUTTON_Y,
         [this](brls::View*) -> bool {
             if (stream_source_ != StreamSource::Cloud) return false;
-            promptCloudSearch();
+            if (!fetching_cloud_->load()) promptCloudSearch();
             return true;
         }, true, false);
-    workspace->registerAction("", brls::ControllerButton::BUTTON_LT,
+    workspace->registerAction("", brls::ControllerButton::BUTTON_LB,
         [this](brls::View*) -> bool {
             if (stream_source_ != StreamSource::Cloud) return false;
             stepCloudTab(-1);
             return true;
         }, true, false);
-    workspace->registerAction("", brls::ControllerButton::BUTTON_RT,
+    workspace->registerAction("", brls::ControllerButton::BUTTON_RB,
         [this](brls::View*) -> bool {
             if (stream_source_ != StreamSource::Cloud) return false;
             stepCloudTab(1);
             return true;
         }, true, false);
-    workspace->registerAction("", brls::ControllerButton::BUTTON_X,
-        [this](brls::View*) -> bool {
+    workspace->registerAction("", brls::ControllerButton::BUTTON_LT,
+        [this](brls::View*) {
             if (stream_source_ != StreamSource::Cloud) return false;
-            if (fetching_cloud_->load() || fetching_consoles_->load()) return true;
-            const auto model = buildCloudLibraryViewModel(
-                ctrl_->getCloudTitles(), ctrl_->getRecentCloudTitles(),
-                ctrl_->getNewCloudTitles(), cloud_search_query_, cloud_filter_,
-                cloud_sort_, cloud_visible_limit_);
-            if (model.total_matches > model.items.size()) loadMoreCloudTitles();
-            else refreshCurrentSource();
+            changeCloudPage(-1);
+            return true;
+        }, true, false);
+    workspace->registerAction("", brls::ControllerButton::BUTTON_RT,
+        [this](brls::View*) {
+            if (stream_source_ != StreamSource::Cloud) return false;
+            changeCloudPage(1);
+            return true;
+        }, true, false);
+    workspace->registerAction("", brls::ControllerButton::BUTTON_X,
+        [this](brls::View*) {
+            if (stream_source_ != StreamSource::Cloud) return false;
+            refreshCurrentSource();
             return true;
         }, true, false);
 
@@ -218,6 +210,7 @@ brls::View* MainActivity::createContentView() {
     scroll->setBackgroundColor(p.background);
     scroll->setScrollingBehavior(brls::ScrollingBehavior::CENTERED);
     auto* root = new brls::Box(brls::Axis::COLUMN);
+    content_root_ = root;
     root->setPadding(24, 42, 32, 42);
     root->setBackgroundColor(p.background);
     scroll->setContentView(root);
@@ -238,6 +231,7 @@ brls::View* MainActivity::createContentView() {
     highlightStreamSource();
 
     auto* content_header = new brls::Box(brls::Axis::ROW);
+    content_header_ = content_header;
     content_header->setHeight(68);
     content_header->setAlignItems(brls::AlignItems::CENTER);
     auto* content_labels = new brls::Box(brls::Axis::COLUMN);
@@ -279,12 +273,20 @@ brls::View* MainActivity::createContentView() {
     root->addView(content_header);
 
     cloud_toolbar_ = new brls::Box(brls::Axis::ROW);
-    cloud_toolbar_->setHeight(52);
+    cloud_toolbar_->setHeight(46);
+    cloud_toolbar_->setMarginBottom(6);
     cloud_toolbar_->setAlignItems(brls::AlignItems::CENTER);
 
+    auto shoulder = [this](const char* text) {
+        auto* label = makeMutedLabel(text, 16);
+        label->setWidth(30);
+        label->setHorizontalAlign(brls::HorizontalAlign::CENTER);
+        cloud_toolbar_->addView(label);
+    };
+    shoulder("L");
     auto add_cloud_tab = [this](brls::Button*& tab, CloudLibraryFilter filter) {
         tab = new brls::Button();
-        tab->setWidth(155);
+        compactButton(tab, 135);
         tab->setMarginRight(8);
         tab->registerClickAction([this, filter](brls::View*) -> bool {
             selectCloudTab(filter);
@@ -296,15 +298,39 @@ brls::View* MainActivity::createContentView() {
     add_cloud_tab(cloud_new_tab_, CloudLibraryFilter::New);
     add_cloud_tab(cloud_all_tab_, CloudLibraryFilter::All);
 
+    shoulder("R");
+
     cloud_sort_btn_ = new brls::Button();
     styleSecondaryButton(cloud_sort_btn_);
-    cloud_sort_btn_->setWidth(210);
-    cloud_sort_btn_->setMarginLeft(24);
+    compactButton(cloud_sort_btn_, 176);
+    cloud_sort_btn_->setMarginLeft(16);
     cloud_sort_btn_->registerClickAction([this](brls::View*) -> bool {
         cycleCloudSort();
         return true;
     });
     cloud_toolbar_->addView(cloud_sort_btn_);
+    auto* spacer = new brls::Box();
+    spacer->setGrow(1.0f);
+    cloud_toolbar_->addView(spacer);
+    auto page_button = [this](int direction) {
+        auto* button = new brls::Button();
+        styleSecondaryButton(button);
+        compactButton(button, 55);
+        button->setText(direction < 0 ? "ZL" : "ZR");
+        button->registerClickAction([this, direction](brls::View*) {
+            changeCloudPage(direction);
+            return true;
+        });
+        cloud_toolbar_->addView(button);
+        return button;
+    };
+    cloud_prev_ = page_button(-1);
+    cloud_page_label_ = makeMutedLabel("", 17);
+    cloud_page_label_->setWidth(104);
+    cloud_page_label_->setHorizontalAlign(brls::HorizontalAlign::CENTER);
+    cloud_page_label_->setTextColor(p.text);
+    cloud_toolbar_->addView(cloud_page_label_);
+    cloud_next_ = page_button(1);
     root->addView(cloud_toolbar_);
     updateCloudToolbar();
 
@@ -312,9 +338,6 @@ brls::View* MainActivity::createContentView() {
     console_list_->setMarginBottom(18);
     root->addView(console_list_);
 
-    // Cloud list reuses console_list_ plain box for emulator stability.
-    // RecyclingList was crashing under Ryubing during first data bind.
-    cloud_list_ = nullptr;
     if (!ctrl_->getConsoles().empty()) {
         refreshConsoles();
     } else {
@@ -349,6 +372,16 @@ brls::View* MainActivity::createContentView() {
 
 void MainActivity::onResume() {
     installStateCallback();
+    if (resume_cloud_posters_ && stream_source_ == StreamSource::Cloud &&
+        ctrl_->getState() != app::StreamState::Streaming) {
+        resume_cloud_posters_ = false;
+        cloud_poster_batch_ = PosterLoader::instance().beginBatch();
+        for (size_t i = 0; i < cloud_cards_.size(); ++i) {
+            cloud_cards_[i]->updateTitle(cloud_model_.items[cloud_page_.begin + i],
+                                         cloud_poster_batch_);
+        }
+        requestCloudMetadata();
+    }
 }
 
 void MainActivity::installStateCallback() {
@@ -402,6 +435,12 @@ void MainActivity::openStreamSettings() {
                         stream_height_,
                         stream::videoBackendOverlayName(video_backend_)));
                 }
+                if (game_language_changed) {
+                    cancelCloudMetadata();
+                    cloud_metadata_.clear();
+                    cloud_page_ = {};
+                    cloud_slot_ = 0;
+                }
                 if (game_language_changed &&
                     stream_source_ == StreamSource::Cloud) {
                     refreshCurrentSource();
@@ -426,6 +465,7 @@ void MainActivity::refreshCurrentSource() {
         }
         if (fetching_cloud_->exchange(true)) return;
 
+        content_title_->setText(brls::getStr("lunarnx/common/xbox_cloud_gaming"));
         if (status_) status_->setText(brls::getStr("lunarnx/main/loading_cloud"));
         setFetchControlsEnabled(false);
         setListLoading(
@@ -452,9 +492,13 @@ void MainActivity::refreshCurrentSource() {
                     self->setFetchControlsEnabled(true);
                     lunar::diagnosticLog("ui-main", "Find xCloud UI update ok=%s",
                                          ok ? "true" : "false");
+                    if (ok && !used_cached_fallback) self->cloud_metadata_.clear();
                     if (self->stream_source_ != StreamSource::Cloud) return;
                     if (ok || restored_cache) {
                         self->refreshCloudTitles();
+                        if (self->source_cloud_->isFocused() || self->refresh_btn_->isFocused()) {
+                            self->focusCloudCard();
+                        }
                         if ((used_cached_fallback || restored_cache) &&
                             self->status_) {
                             self->status_->setText(brls::getStr(
@@ -599,7 +643,6 @@ void MainActivity::startConsoleStream(const std::string& server_id,
 void MainActivity::refreshConsoles() {
     if (!console_list_) return;
     const auto& p = uiPalette();
-    setCloudListVisible(false);
     console_list_->setVisibility(brls::Visibility::VISIBLE);
     PosterLoader::instance().beginBatch();
     prepareConsoleListForReplacement(refresh_btn_);
@@ -682,7 +725,6 @@ void MainActivity::refreshConsoles() {
 
 void MainActivity::setConsoleListMessage(const std::string& message) {
     if (!console_list_) return;
-    setCloudListVisible(false);
     console_list_->setVisibility(brls::Visibility::VISIBLE);
     PosterLoader::instance().beginBatch();
     prepareConsoleListForReplacement(
@@ -715,7 +757,6 @@ void MainActivity::setConsoleListMessage(const std::string& message) {
 void MainActivity::setListLoading(const std::string& title,
                                   const std::string& detail) {
     if (!console_list_) return;
-    setCloudListVisible(false);
     console_list_->setVisibility(brls::Visibility::VISIBLE);
     PosterLoader::instance().beginBatch();
     prepareConsoleListForReplacement(
@@ -781,20 +822,21 @@ void MainActivity::prepareConsoleListForReplacement(brls::View* preferred_focus)
         if (stable_focus) brls::Application::giveFocus(stable_focus);
     }
 
-    // Persistent controls can retain raw custom routes into the dynamic list.
-    // Rewire them to persistent peers before any card is queued for deletion.
-    if (stream_source_ == StreamSource::Cloud) {
+    // Clear routes even for hidden tabs before detaching dynamic views.
+    cancelCloudMetadata();
+    cloud_cards_.clear();
+    if (cloud_toolbar_) {
         wireVerticalGridNavigation({{refresh_btn_, cloud_search_btn_},
-            {cloud_recent_tab_, cloud_new_tab_, cloud_all_tab_, cloud_sort_btn_}});
-    } else {
-        wireVerticalGridNavigation({{refresh_btn_}});
+                                    cloudToolbarControls()});
     }
-
+    if (stream_source_ == StreamSource::Xbox) {
+        wireVerticalGridNavigation({{refresh_btn_}});
+    } else {
+        cloud_page_label_->setText("–");
+        cloud_prev_->setState(brls::ButtonState::DISABLED);
+        cloud_next_->setState(brls::ButtonState::DISABLED);
+    }
     console_list_->clearViews();
-    cloud_more_btn_ = nullptr;
-    cloud_prev_sentinel_ = nullptr;
-    cloud_rendered_count_ = 0;
-    cloud_navigation_rows_.clear();
 }
 
 void MainActivity::confirmSignOut() {
@@ -832,22 +874,41 @@ void MainActivity::resetToAuthActivity() {
 void MainActivity::setStreamSource(StreamSource source) {
     signout_pending_ = false;
     stream_source_ = source;
+    const bool cloud = source == StreamSource::Cloud;
+    content_root_->setPadding(cloud ? 4 : 24, 42, cloud ? 0 : 32, 42);
+    content_header_->setHeight(cloud ? 50 : 68);
+    console_list_->setMarginBottom(cloud ? 0 : 18);
+    status_->setHeight(cloud ? 26 : 34);
+    status_->setSingleLine(cloud);
+    status_->setFontSize(cloud ? 15 : 13);
+    status_->setText("");
+    if (scroll_frame_) scroll_frame_->setContentOffsetY(0, false);
     highlightStreamSource();
     updateRefreshButtonLabel();
-    updateCloudSearchButtonLabel();
     updateCloudToolbar();
     if (!console_list_) return;
 
     if (source == StreamSource::Cloud) {
+        if (fetching_cloud_->load()) {
+            setListLoading(brls::getStr("lunarnx/main/loading_cloud_library"),
+                           brls::getStr("lunarnx/main/cloud_fetch_detail"));
+            return;
+        }
         if (!ctrl_->getCloudTitles().empty()) {
-            refreshCloudTitles();
+            rebuildCloudList();
+            focusCloudCard();
             return;
         }
         if (ctrl_->restoreCloudTitlesFromCache()) {
-            refreshCloudTitles();
+            rebuildCloudList();
+            focusCloudCard();
             if (status_) {
                 status_->setText(brls::getStr("lunarnx/main/cloud_cache_loaded"));
             }
+            return;
+        }
+        if (ctrl_->hasCredentials() && !fetching_consoles_->load()) {
+            refreshCurrentSource();
             return;
         }
         if (!ctrl_->hasCloudAccess()) {
@@ -859,6 +920,11 @@ void MainActivity::setStreamSource(StreamSource source) {
     }
 
     // Xbox home
+    if (fetching_consoles_->load()) {
+        setListLoading(brls::getStr("lunarnx/main/searching_consoles"),
+                       brls::getStr("lunarnx/main/console_fetch_detail"));
+        return;
+    }
     if (!ctrl_->getConsoles().empty()) {
         refreshConsoles();
     } else {
@@ -883,9 +949,17 @@ void MainActivity::highlightStreamSource() {
 
 void MainActivity::updateRefreshButtonLabel() {
     if (refresh_btn_) {
-        refresh_btn_->setText(stream_source_ == StreamSource::Cloud
-            ? brls::getStr("lunarnx/main/refresh_library")
-            : brls::getStr("lunarnx/main/find_xbox"));
+        if (stream_source_ == StreamSource::Cloud) {
+            styleSecondaryButton(refresh_btn_);
+            compactButton(refresh_btn_, 154);
+            refresh_btn_->setText("X   " + brls::getStr("lunarnx/main/refresh_library"));
+        } else {
+            stylePrimaryButton(refresh_btn_);
+            refresh_btn_->setWidth(brls::View::AUTO);
+            refresh_btn_->setPadding(15, 25, 15, 25);
+            refresh_btn_->setFontSize(18);
+            refresh_btn_->setText(brls::getStr("lunarnx/main/find_xbox"));
+        }
     }
     if (content_title_) {
         content_title_->setText(stream_source_ == StreamSource::Cloud
@@ -908,12 +982,10 @@ void MainActivity::updateCloudSearchButtonLabel() {
         return;
     }
     cloud_search_btn_->setVisibility(brls::Visibility::VISIBLE);
-    if (cloud_search_query_.empty()) {
-        cloud_search_btn_->setText(brls::getStr("lunarnx/main/search_library"));
-    } else {
-        cloud_search_btn_->setText(
-            brls::getStr("lunarnx/main/search_query", cloud_search_query_));
-    }
+    compactButton(cloud_search_btn_, 226);
+    cloud_search_btn_->setText("Y   " + (cloud_search_query_.empty()
+        ? brls::getStr("lunarnx/main/search_library")
+        : brls::getStr("lunarnx/main/search_query", shortQuery(cloud_search_query_))));
 }
 
 void MainActivity::updateCloudToolbar() {
@@ -923,278 +995,259 @@ void MainActivity::updateCloudToolbar() {
         cloud ? brls::Visibility::VISIBLE : brls::Visibility::GONE);
     if (!cloud) return;
     const auto update_tab = [this](brls::Button* tab, CloudLibraryFilter filter) {
-        if (!tab) return;
+        const bool selected = cloud_filter_ == filter && cloud_search_query_.empty();
         tab->setText(brls::getStr(cloudLibraryFilterKey(filter)));
-        if (cloud_filter_ == filter) stylePrimaryButton(tab);
-        else styleSecondaryButton(tab);
+        styleQuietButton(tab);
+        compactButton(tab, 135);
+        tab->setTextColor(selected ? uiPalette().accent : uiPalette().text_muted);
+        tab->setLineColor(uiPalette().accent);
+        tab->setLineBottom(selected ? 3 : 0);
     };
     update_tab(cloud_all_tab_, CloudLibraryFilter::All);
     update_tab(cloud_recent_tab_, CloudLibraryFilter::Recent);
     update_tab(cloud_new_tab_, CloudLibraryFilter::New);
-    if (cloud_sort_btn_) {
-        cloud_sort_btn_->setText(brls::getStr(
-            "lunarnx/main/sort_by", brls::getStr(cloudLibrarySortKey(cloud_sort_))));
-    }
+    cloud_sort_btn_->setText(brls::getStr(
+        "lunarnx/main/sort_by", brls::getStr(cloudLibrarySortKey(cloud_sort_))));
 }
 
-void MainActivity::selectCloudTab(CloudLibraryFilter filter, bool focus_tab) {
-    if (stream_source_ != StreamSource::Cloud) return;
+std::vector<brls::View*> MainActivity::cloudToolbarControls() const {
+    return {cloud_recent_tab_, cloud_new_tab_, cloud_all_tab_, cloud_sort_btn_,
+            cloud_prev_, cloud_next_};
+}
+
+void MainActivity::selectCloudTab(CloudLibraryFilter filter) {
+    if (stream_source_ != StreamSource::Cloud || fetching_cloud_->load()) return;
+    cloud_search_query_.clear();
+    updateCloudSearchButtonLabel();
     cloud_filter_ = filter;
-    brls::Button* selected = filter == CloudLibraryFilter::Recent
-        ? cloud_recent_tab_
-        : filter == CloudLibraryFilter::New ? cloud_new_tab_ : cloud_all_tab_;
-    if (focus_tab && selected) brls::Application::giveFocus(selected);
-    cloud_visible_limit_ = 20;
-    cloud_page_start_ = 0;
-    rebuildCloudList();
+    cloud_first_view_ = false;
+    cloud_page_ = {};
+    cloud_slot_ = 0;
+    updateCloudToolbar();
+    refreshCloudTitles();
+    focusCloudCard();
 }
 
 void MainActivity::stepCloudTab(int direction) {
-    int index = cloud_filter_ == CloudLibraryFilter::Recent
-        ? 0 : cloud_filter_ == CloudLibraryFilter::New ? 1 : 2;
-    index = (index + (direction < 0 ? 2 : 1)) % 3;
-    selectCloudTab(index == 0 ? CloudLibraryFilter::Recent
-                              : index == 1 ? CloudLibraryFilter::New
-                                           : CloudLibraryFilter::All);
+    auto filter = nextCloudLibraryFilter(cloud_filter_);
+    if (direction < 0) filter = nextCloudLibraryFilter(filter);
+    selectCloudTab(filter);
 }
 
 void MainActivity::cycleCloudSort() {
-    if (stream_source_ != StreamSource::Cloud) return;
-    if (cloud_sort_btn_) brls::Application::giveFocus(cloud_sort_btn_);
+    if (stream_source_ != StreamSource::Cloud || fetching_cloud_->load()) return;
     cloud_sort_ = nextCloudLibrarySort(cloud_sort_);
-    cloud_visible_limit_ = 20;
-    cloud_page_start_ = 0;
-    rebuildCloudList();
+    cloud_page_ = {};
+    cloud_slot_ = 0;
+    updateCloudToolbar();
+    refreshCloudTitles();
+    focusCloudCard();
 }
 
-void MainActivity::loadMoreCloudTitles() {
-    if (stream_source_ != StreamSource::Cloud) return;
-    cloud_page_start_ += 20;
-    cloud_visible_limit_ = cloud_page_start_ + 20;
-    lunar::diagnosticLog("ui-main", "cloud next page start=%zu end=%zu",
-                         cloud_page_start_, cloud_visible_limit_);
-    rebuildCloudList();
-    const size_t first_card_row = cloud_prev_sentinel_ ? 3 : 2;
-    if (cloud_navigation_rows_.size() > first_card_row &&
-        !cloud_navigation_rows_[first_card_row].empty()) {
-        brls::Application::giveFocus(cloud_navigation_rows_[first_card_row][0]);
-    }
+void MainActivity::changeCloudPage(int direction) {
+    if (stream_source_ != StreamSource::Cloud || fetching_cloud_->load() ||
+        cloud_cards_.empty()) return;
+    if (direction < 0 && cloud_page_.hasPrevious()) --cloud_page_.index;
+    else if (direction > 0 && cloud_page_.hasNext()) ++cloud_page_.index;
+    else return;
+
+    // Paging does not re-copy, filter or sort the controller's entire library.
+    renderCloudPage();
+    focusCloudCard();
 }
 
-void MainActivity::loadPreviousCloudTitles() {
-    if (stream_source_ != StreamSource::Cloud || cloud_page_start_ == 0) return;
-    cloud_page_start_ = cloud_page_start_ >= 20 ? cloud_page_start_ - 20 : 0;
-    cloud_visible_limit_ = cloud_page_start_ + 20;
-    lunar::diagnosticLog("ui-main", "cloud previous window start=%zu end=%zu",
-                         cloud_page_start_, cloud_visible_limit_);
-    rebuildCloudList();
-    if (cloud_navigation_rows_.size() > 2) {
-        auto& last_card_row = cloud_navigation_rows_.back();
-        if (!last_card_row.empty()) brls::Application::giveFocus(last_card_row.back());
-    }
-}
-
-brls::View* MainActivity::appendCloudCards(
-    const std::vector<api::CloudTitle>& items, size_t start_index) {
-    if (!console_list_ || start_index >= items.size()) return nullptr;
-
-    std::set<std::string> new_ids;
-    for (const auto& title : ctrl_->getNewCloudTitles()) {
-        new_ids.insert(title.product_id.empty() ? title.title_id : title.product_id);
-    }
-    brls::View* first_new_card = nullptr;
-    for (size_t start = start_index; start < items.size(); start += 4) {
-        auto* row = new brls::Box(brls::Axis::ROW);
-        row->setHeight(380);
-        std::vector<brls::View*> navigation_row;
-        const size_t end = std::min(start + 4, items.size());
-        for (size_t index = start; index < end; ++index) {
-            const auto& title = items[index];
-            const std::string key = title.product_id.empty()
-                ? title.title_id : title.product_id;
-            auto* card = new CloudGameCard(
-                title, new_ids.count(key) != 0, cloud_poster_batch_,
-                [this](const lunar::api::CloudTitle& selected) {
-                    startCloudTitleStream(
-                        selected.title_id,
-                        selected.name.empty() ? selected.title_id : selected.name);
-                });
-            row->addView(card);
-            navigation_row.push_back(card);
-            if (!first_new_card) first_new_card = card;
-        }
-        console_list_->addView(row);
-        cloud_navigation_rows_.push_back(std::move(navigation_row));
-    }
-    cloud_rendered_count_ = items.size();
-    return first_new_card;
-}
-
-void MainActivity::attachCloudMoreButton(size_t remaining) {
-    if (!console_list_ || remaining == 0) return;
-    (void) remaining;
-    auto alive = alive_;
-    cloud_more_btn_ = new CloudPageSentinel([this, alive]() {
-        if (!alive->load()) return;
-        loadMoreCloudTitles();
-    });
-    console_list_->addView(cloud_more_btn_);
-    rewireCloudNavigation();
-}
-
-void MainActivity::attachCloudPreviousSentinel() {
-    if (!console_list_ || cloud_page_start_ == 0) return;
-    auto alive = alive_;
-    cloud_prev_sentinel_ = new CloudPageSentinel([this, alive]() {
-        if (!alive->load()) return;
-        loadPreviousCloudTitles();
-    });
-    console_list_->addView(cloud_prev_sentinel_);
-    cloud_navigation_rows_.push_back({cloud_prev_sentinel_});
-}
-
-void MainActivity::rewireCloudNavigation() {
-    auto rows = cloud_navigation_rows_;
-    if (cloud_more_btn_) rows.push_back({cloud_more_btn_});
-    wireVerticalGridNavigation(rows);
-}
-
-void MainActivity::setCloudListVisible(bool visible) {
-    if (console_list_) {
-        console_list_->setVisibility(brls::Visibility::VISIBLE);
+void MainActivity::focusCloudCard() {
+    if (!cloud_cards_.empty()) {
+        brls::Application::giveFocus(cloud_cards_[cloud_page_.focusSlot(cloud_slot_)]);
+    } else {
+        auto* tab = cloud_filter_ == CloudLibraryFilter::Recent ? cloud_recent_tab_
+            : cloud_filter_ == CloudLibraryFilter::New ? cloud_new_tab_ : cloud_all_tab_;
+        brls::Application::giveFocus(cloud_search_query_.empty() ? tab : cloud_search_btn_);
     }
 }
 
 void MainActivity::rebuildCloudList() {
-    lunar::diagnosticLog("ui-main", "rebuildCloudList begin");
-    if (!console_list_) {
-        lunar::diagnosticLog("ui-main", "rebuildCloudList missing console_list");
+    auto titles = ctrl_->getCloudTitles();
+    for (auto& title : titles) {
+        auto it = cloud_metadata_.find(title.product_id);
+        if (it != cloud_metadata_.end()) applyCloudMetadata(title, it->second);
+    }
+    const auto recent = ctrl_->getRecentCloudTitles();
+    const auto newly = ctrl_->getNewCloudTitles();
+    auto build = [&] {
+        return buildCloudLibraryViewModel(titles, recent, newly, cloud_search_query_,
+                                          cloud_filter_, cloud_sort_);
+    };
+    cloud_model_ = build();
+    if (cloud_first_view_ && cloud_filter_ == CloudLibraryFilter::Recent &&
+        cloud_search_query_.empty() && cloud_model_.items.empty()) {
+        cloud_filter_ = CloudLibraryFilter::All;
+        cloud_model_ = build();
+    }
+    cloud_first_view_ = false;
+    renderCloudPage();
+}
+
+void MainActivity::renderCloudPage() {
+    cloud_page_ = cloudPageFor(cloud_model_.items.size(), cloud_page_.index);
+    updateCloudToolbar();
+    const bool searching = !cloud_search_query_.empty();
+    const auto heading = brls::getStr(searching
+        ? "lunarnx/main/search_results" : "lunarnx/common/xbox_cloud_gaming");
+    content_title_->setText(brls::getStr("lunarnx/main/cloud_heading", heading,
+                                         cloud_model_.total_matches));
+    if (status_) status_->setText("");
+    if (!cloud_page_.count) {
+        setConsoleListMessage(searching
+            ? brls::getStr("lunarnx/main/no_search_matches", cloud_search_query_)
+            : brls::getStr("lunarnx/main/empty_cloud_tab"));
         return;
     }
 
     cloud_poster_batch_ = PosterLoader::instance().beginBatch();
-    brls::Button* selected_tab = cloud_filter_ == CloudLibraryFilter::Recent
+    auto* selected_tab = cloud_filter_ == CloudLibraryFilter::Recent
         ? cloud_recent_tab_
         : cloud_filter_ == CloudLibraryFilter::New ? cloud_new_tab_ : cloud_all_tab_;
-    if (scroll_frame_) scroll_frame_->setContentOffsetY(0, false);
     prepareConsoleListForReplacement(selected_tab);
-    cloud_navigation_rows_.push_back({refresh_btn_, cloud_search_btn_});
-    cloud_navigation_rows_.push_back(
-        {cloud_recent_tab_, cloud_new_tab_, cloud_all_tab_, cloud_sort_btn_});
-    console_list_->setVisibility(brls::Visibility::VISIBLE);
+    if (scroll_frame_) scroll_frame_->setContentOffsetY(0, false);
+    cloud_page_label_->setText(std::to_string(cloud_page_.index + 1) + " / " +
+                               std::to_string(cloud_page_.count));
+    cloud_prev_->setState(cloud_page_.hasPrevious()
+        ? brls::ButtonState::ENABLED : brls::ButtonState::DISABLED);
+    cloud_next_->setState(cloud_page_.hasNext()
+        ? brls::ButtonState::ENABLED : brls::ButtonState::DISABLED);
 
-    auto titles = ctrl_->getCloudTitles();
-    auto recent = ctrl_->getRecentCloudTitles();
-    auto newly = ctrl_->getNewCloudTitles();
-    lunar::diagnosticLog("ui-main", "rebuildCloudList data all=%zu recent=%zu new=%zu",
-                         titles.size(), recent.size(), newly.size());
-
-    // Testing helper: ensure Fortnite (F2P xCloud) is playable even when not in
-    // the current recent/full library payload.
-    auto has_fortnite = [](const std::vector<lunar::api::CloudTitle>& list) {
-        for (const auto& t : list) {
-            const std::string id = t.title_id;
-            const std::string name = t.name;
-            if (id == "FORTNITE" || name.find("Fortnite") != std::string::npos ||
-                name.find("fortnite") != std::string::npos) {
-                return true;
-            }
+    std::vector<std::vector<brls::View*>> rows{
+        {refresh_btn_, cloud_search_btn_}, cloudToolbarControls()};
+    for (size_t start = cloud_page_.begin; start < cloud_page_.end; start += kCloudColumns) {
+        auto* row = new brls::Box(brls::Axis::ROW);
+        row->setHeight(212);
+        rows.emplace_back();
+        const auto end = std::min(start + kCloudColumns, cloud_page_.end);
+        for (size_t i = start; i < end; ++i) {
+            auto* card = new CloudGameCard(
+                cloud_model_.items[i], cloud_poster_batch_,
+                [this](const api::CloudTitle& title) {
+                    if (title.title_id.empty()) {
+                        status_->setText(brls::getStr("lunarnx/main/title_unavailable"));
+                        return;
+                    }
+                    startCloudTitleStream(title.title_id,
+                        title.name.empty() ? title.title_id : title.name);
+                },
+                [this, slot = i - cloud_page_.begin](const api::CloudTitle& title) {
+                    cloud_slot_ = slot;
+                    std::string detail = title.name.empty() ? title.title_id : title.name;
+                    if (!title.publisher.empty()) detail += "   ·   " + title.publisher;
+                    if (title.is_recent) detail += "   ·   " + brls::getStr("lunarnx/main/badge_recent");
+                    if (status_) status_->setText(detail);
+                });
+            row->addView(card);
+            rows.back().push_back(card);
+            cloud_cards_.push_back(card);
         }
-        return false;
-    };
-    if (!ctrl_->isMockMode() && !has_fortnite(titles) && !has_fortnite(recent)) {
-        lunar::api::CloudTitle fn;
-        fn.title_id = "FORTNITE";
-        fn.name = "Fortnite (F2P test)";
-        fn.publisher = "Epic Games";
-        fn.product_id = "BT5P2X999VH2";
-        recent.insert(recent.begin(), fn);
-        titles.insert(titles.begin(), fn);
-        lunar::diagnosticLog("ui-main", "Injected Fortnite F2P test entry");
+        console_list_->addView(row);
     }
+    wireVerticalGridNavigation(rows);
+    requestCloudMetadata();
+}
 
+void MainActivity::cancelCloudMetadata() {
+    if (cloud_cancel_) cloud_cancel_->store(true);
+}
 
-    auto view_model = buildCloudLibraryViewModel(
-        titles, recent, newly, cloud_search_query_, cloud_filter_, cloud_sort_,
-        cloud_visible_limit_);
-    if (cloud_page_start_ >= view_model.total_matches) {
-        cloud_page_start_ = 0;
-        cloud_visible_limit_ = 20;
-        view_model = buildCloudLibraryViewModel(
-            titles, recent, newly, cloud_search_query_, cloud_filter_, cloud_sort_,
-            cloud_visible_limit_);
+void MainActivity::requestCloudMetadata() {
+    // Single flight: a cancelled job's completion picks up only the latest page.
+    if (resume_cloud_posters_ || cloud_metadata_busy_ || cloud_cards_.empty() || connecting_->load() ||
+        stream_source_ != StreamSource::Cloud || ctrl_->isMockMode() ||
+        platform::networkWorkersShuttingDown()) return;
+    std::vector<api::CloudTitle> missing;
+    for (size_t i = cloud_page_.begin; i < cloud_page_.end; ++i) {
+        const auto& title = cloud_model_.items[i];
+        if (api::XboxApiClient::needsCloudMetadata(title)) missing.push_back(title);
     }
-    if (status_) status_->setText(brls::getStr(
-        cloud_search_query_.empty()
-            ? "lunarnx/main/library_count"
-            : "lunarnx/main/search_count",
-        view_model.total_matches));
-    updateCloudToolbar();
+    if (missing.empty()) return;
 
-    if (view_model.items.empty()) {
-        setConsoleListMessage(cloud_search_query_.empty()
-            ? brls::getStr("lunarnx/main/no_cloud_titles")
-            : brls::getStr("lunarnx/main/no_search_matches", cloud_search_query_));
-        return;
-    }
-
-    attachCloudPreviousSentinel();
-
-    const size_t page_end = std::min(view_model.items.size(), cloud_page_start_ + 20);
-    std::vector<api::CloudTitle> page_items(
-        view_model.items.begin() + static_cast<std::ptrdiff_t>(cloud_page_start_),
-        view_model.items.begin() + static_cast<std::ptrdiff_t>(page_end));
-    appendCloudCards(page_items, 0);
-
-    if (view_model.total_matches > page_end) {
-        attachCloudMoreButton(view_model.total_matches - page_end);
-    } else {
-        rewireCloudNavigation();
-    }
-
-    lunar::diagnosticLog("ui-main", "rebuildCloudList done");
+    const auto locale = ctrl_->getPreferredGameLanguage();
+    const auto alive = alive_;
+    const auto cancel = cloud_cancel_ = std::make_shared<std::atomic<bool>>(false);
+    cloud_metadata_busy_ = true;
+    const bool started = platform::startNetworkWorker("cloud-page",
+        [this, alive, cancel, locale, page = std::move(missing)] {
+            const auto stopped = [alive, cancel] {
+                return !alive->load() || cancel->load() || platform::networkWorkersShuttingDown();
+            };
+            std::vector<api::CloudTitle> updates;
+            try {
+                updates = api::XboxApiClient::fetchCloudPageMetadata(page, locale, stopped);
+            } catch (...) {
+                lunar::diagnosticLog("ui-main", "cloud page lookup failed");
+            }
+            if (!alive->load() || platform::networkWorkersShuttingDown()) return;
+            brls::sync([this, alive, cancel, updates = std::move(updates)] {
+                if (!alive->load()) return;
+                cloud_metadata_busy_ = false;
+                if (cancel->load()) {
+                    requestCloudMetadata();
+                    return;
+                }
+                // Patch live cards in place. The next explicit sort, search or
+                // tab selection can use new names without reordering under focus.
+                for (const auto& update : updates) {
+                    cloud_metadata_[update.product_id] = update;
+                    for (size_t i = 0; i < cloud_cards_.size(); ++i) {
+                        auto& title = cloud_model_.items[cloud_page_.begin + i];
+                        if (title.product_id != update.product_id) continue;
+                        applyCloudMetadata(title, update);
+                        cloud_cards_[i]->updateTitle(title, cloud_poster_batch_);
+                    }
+                }
+            });
+        });
+    if (!started) cloud_metadata_busy_ = false;
 }
 
 void MainActivity::refreshCloudTitles() {
-    lunar::diagnosticLog("ui-main", "refreshCloudTitles begin");
-    if (!console_list_) {
-        lunar::diagnosticLog("ui-main", "refreshCloudTitles missing console_list");
-        return;
-    }
-    auto titles = ctrl_->getCloudTitles();
-    lunar::diagnosticLog("ui-main", "refreshCloudTitles titles=%zu", titles.size());
-    if (titles.empty()) {
+    if (!console_list_) return;
+    if (ctrl_->getCloudTitles().empty()) {
         setConsoleListMessage(ctrl_->getCloudTitleFetchError().empty()
             ? brls::getStr("lunarnx/main/no_cloud_found")
             : ctrl_->getCloudTitleFetchError());
         return;
     }
     rebuildCloudList();
-    lunar::diagnosticLog("ui-main", "refreshCloudTitles end");
+}
+
+void MainActivity::setCloudQuery(std::string query) {
+    if (cloud_search_query_.empty() && !query.empty()) {
+        before_search_page_ = cloud_page_.index;
+        before_search_slot_ = cloud_slot_;
+    }
+    if (!cloud_search_query_.empty() && query.empty()) {
+        cloud_page_.index = before_search_page_;
+        cloud_slot_ = before_search_slot_;
+    } else {
+        cloud_page_.index = 0;
+        cloud_slot_ = 0;
+    }
+    cloud_search_query_ = std::move(query);
+    updateCloudSearchButtonLabel();
+    refreshCloudTitles();
+    focusCloudCard();
 }
 
 void MainActivity::promptCloudSearch() {
-    // Swkbd on Switch; plain empty-clear if dialog cancelled.
+    auto* ime = brls::Application::getImeManager();
+    if (!ime || fetching_cloud_->load()) return;
     auto alive = alive_;
-    brls::Application::getImeManager()->openForText(
-        [this, alive](const std::string& text) {
-            if (!alive->load()) return;
-            cloud_search_query_ = text;
-            // trim
-            while (!cloud_search_query_.empty() &&
-                   std::isspace(static_cast<unsigned char>(cloud_search_query_.front()))) {
-                cloud_search_query_.erase(cloud_search_query_.begin());
-            }
-            while (!cloud_search_query_.empty() &&
-                   std::isspace(static_cast<unsigned char>(cloud_search_query_.back()))) {
-                cloud_search_query_.pop_back();
-            }
-            cloud_visible_limit_ = 20;
-            cloud_page_start_ = 0;
-            updateCloudSearchButtonLabel();
-            if (stream_source_ == StreamSource::Cloud) {
-                refreshCloudTitles();
-            }
+    ime->openForText(
+        [this, alive](std::string text) {
+            if (!alive->load() || stream_source_ != StreamSource::Cloud ||
+                fetching_cloud_->load()) return;
+            auto space = [](unsigned char c) { return std::isspace(c); };
+            text.erase(text.begin(), std::find_if_not(text.begin(), text.end(), space));
+            text.erase(std::find_if_not(text.rbegin(), text.rend(), space).base(), text.end());
+            setCloudQuery(std::move(text));
         },
         brls::getStr("lunarnx/main/search_ime_title"),
         brls::getStr("lunarnx/main/search_ime_hint"),
@@ -1220,6 +1273,8 @@ void MainActivity::startCloudTitleStream(const std::string& title_id,
         return;
     }
 
+    cancelCloudMetadata();
+    resume_cloud_posters_ = true;
     PosterLoader::instance().beginBatch();
 
     status_->setText(brls::getStr("lunarnx/main/starting_xcloud", title_name));

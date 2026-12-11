@@ -61,6 +61,53 @@ int main() {
     assert(recent_order.items.size() == library.size());
     assert(recent_order.items[0].title_id == "2");
     assert(recent_order.items[1].title_id == "3");
+    // Search spans tabs. Store IDs remain searchable before the first cover arrives.
+    auto global = buildCloudLibraryViewModel(
+        library, recent, newly_added, "moJAng", CloudLibraryFilter::Recent,
+        CloudLibrarySort::Title);
+    assert(global.total_matches == 1 && global.items.front().title_id == "2");
+
+    auto second_target = title("alt", "Other edition", "Studio");
+    second_target.product_id = "1";
+    auto by_id = buildCloudLibraryViewModel(
+        {library[1], library[1], second_target, {}}, recent, {}, "1",
+        CloudLibraryFilter::New, CloudLibrarySort::Title);
+    assert(by_id.items.size() == 2 && by_id.items[0].is_recent);
+    assert(!by_id.items[1].is_recent);
+    auto update = title("store", "新名称", "Publisher");
+    update.product_id = "1";
+    update.image_url = "https://example.test/image.jpg";
+    lunar::ui::applyCloudMetadata(by_id.items.front(), update);
+    assert(by_id.items.front().title_id == "1" && by_id.items.front().is_recent);
+    assert(by_id.items.front().name == "新名称");
+    assert(by_id.items.front().image_url == update.image_url);
+    update.product_id = "stray";
+    lunar::ui::applyCloudMetadata(by_id.items.back(), update);
+    assert(by_id.items.back().name == "Other edition");
+
+    using lunar::ui::cloudPageFor;
+    using lunar::ui::kCloudPageSize;
+    static_assert(kCloudPageSize == 12);
+    const auto empty = cloudPageFor(0, 4);
+    assert(empty.count == 0 && empty.begin == empty.end);
+    assert(!empty.hasNext() && !empty.hasPrevious() && empty.focusSlot(8) == 0);
+    for (size_t total = 1; total <= 2049; ++total) {
+        size_t cursor = 0;
+        for (size_t i = 0; cursor < total; ++i) {
+            const auto page = cloudPageFor(total, i);
+            assert(page.begin == cursor && page.end <= total && page.end > page.begin);
+            assert(page.end - page.begin <= kCloudPageSize);
+            assert(page.hasNext() == (page.end < total) && page.hasPrevious() == (i != 0));
+            assert(page.focusSlot(11) == page.end - page.begin - 1);
+            assert(page.focusSlot(0) == 0);
+            cursor = page.end;
+        }
+        const auto last = cloudPageFor(total, 99999);
+        assert(last.end == total && !last.hasNext());
+        assert(last.index + 1 == last.count);
+    }
+    assert(cloudPageFor(26, 2).focusSlot(7) == 1);
+
 
     std::cout << "cloud library model tests passed\n";
     return 0;

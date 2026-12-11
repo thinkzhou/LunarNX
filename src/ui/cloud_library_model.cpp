@@ -15,8 +15,8 @@ std::string lower(std::string value) {
 }
 
 std::string identity(const api::CloudTitle& title) {
-    if (!title.product_id.empty()) return "p:" + lower(title.product_id);
     if (!title.title_id.empty()) return "t:" + lower(title.title_id);
+    if (!title.product_id.empty()) return "p:" + lower(title.product_id);
     return "n:" + lower(title.name);
 }
 
@@ -27,6 +27,26 @@ std::set<std::string> identities(const std::vector<api::CloudTitle>& titles) {
 }
 
 } // namespace
+
+CloudLibraryPage cloudPageFor(size_t total, size_t requested_index) {
+    if (!total) return {};
+    const size_t count = 1 + (total - 1) / kCloudPageSize;
+    const size_t index = std::min(requested_index, count - 1);
+    const size_t begin = index * kCloudPageSize;
+    return {index, count, begin, begin + std::min(kCloudPageSize, total - begin)};
+}
+
+size_t CloudLibraryPage::focusSlot(size_t preferred) const {
+    return end > begin ? std::min(preferred, end - begin - 1) : 0;
+}
+
+void applyCloudMetadata(api::CloudTitle& title, const api::CloudTitle& update) {
+    if (title.product_id.empty() || title.product_id != update.product_id) return;
+    if (!update.name.empty()) title.name = update.name;
+    if (!update.publisher.empty()) title.publisher = update.publisher;
+    if (!update.image_url.empty()) title.image_url = update.image_url;
+    if (title.title_id.empty()) title.title_id = update.title_id;
+}
 
 CloudLibraryViewModel buildCloudLibraryViewModel(
     const std::vector<api::CloudTitle>& library,
@@ -45,22 +65,23 @@ CloudLibraryViewModel buildCloudLibraryViewModel(
     const std::string normalized_query = lower(query);
 
     CloudLibraryViewModel result;
-    result.items.reserve(std::min(library.size(), visible_limit));
     std::vector<api::CloudTitle> matches;
     matches.reserve(library.size());
 
+    std::set<std::string> seen;
     for (const auto& title : library) {
+        if (title.title_id.empty() && title.product_id.empty()) continue;
         const std::string id = identity(title);
         const bool is_recent = title.is_recent || recent_ids.count(id) != 0;
         const bool is_new = new_ids.count(id) != 0;
         const bool filter_match =
-            filter == CloudLibraryFilter::All ||
+            !normalized_query.empty() || filter == CloudLibraryFilter::All ||
             (filter == CloudLibraryFilter::Recent && is_recent) ||
             (filter == CloudLibraryFilter::New && is_new);
         const bool query_match = normalized_query.empty() ||
-            lower(title.name + " " + title.publisher).find(normalized_query) !=
-                std::string::npos;
-        if (!filter_match || !query_match) continue;
+            lower(title.name + " " + title.publisher + " " + title.title_id + " " +
+                  title.product_id).find(normalized_query) != std::string::npos;
+        if (!filter_match || !query_match || !seen.insert(id).second) continue;
 
         auto item = title;
         item.is_recent = is_recent;

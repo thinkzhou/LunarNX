@@ -2,16 +2,18 @@
 #ifdef __SWITCH__
 #include <borealis.hpp>
 #include "../app/stream_controller.h"
-#include "recycling_list.hpp"
 #include "poster_loader.h"
 #include "cloud_library_model.h"
 #include <memory>
 #include <atomic>
 #include <chrono>
+#include <map>
 #include <string>
 #include <vector>
 
 namespace lunar::ui {
+
+class CloudGameCard;
 
 class MainActivity : public brls::Activity {
 public:
@@ -28,8 +30,9 @@ private:
     std::shared_ptr<std::atomic<bool>> fetching_cloud_ = std::make_shared<std::atomic<bool>>(false);
     brls::Label* gamer_tag_ = nullptr;
     brls::ScrollingFrame* scroll_frame_ = nullptr;
-    brls::Box* console_list_ = nullptr; // home consoles + non-cloud messages
-    RecyclingList* cloud_list_ = nullptr; // xCloud virtualized list
+    brls::Box* content_root_ = nullptr;
+    brls::Box* content_header_ = nullptr;
+    brls::Box* console_list_ = nullptr;
     brls::Label* status_ = nullptr;
     brls::Button* source_xbox_ = nullptr;
     brls::Button* source_cloud_ = nullptr;
@@ -40,8 +43,9 @@ private:
     brls::Button* cloud_recent_tab_ = nullptr;
     brls::Button* cloud_new_tab_ = nullptr;
     brls::Button* cloud_sort_btn_ = nullptr;
-    brls::Button* cloud_more_btn_ = nullptr;
-    brls::Button* cloud_prev_sentinel_ = nullptr;
+    brls::Button* cloud_prev_ = nullptr;
+    brls::Button* cloud_next_ = nullptr;
+    brls::Label* cloud_page_label_ = nullptr;
     brls::Label* content_title_ = nullptr;
     brls::Label* content_subtitle_ = nullptr;
     enum class StreamSource { Xbox, Cloud };
@@ -49,11 +53,18 @@ private:
     std::string cloud_search_query_;
     CloudLibraryFilter cloud_filter_ = CloudLibraryFilter::Recent;
     CloudLibrarySort cloud_sort_ = CloudLibrarySort::RecentFirst;
-    size_t cloud_visible_limit_ = 20;
-    size_t cloud_page_start_ = 0;
-    size_t cloud_rendered_count_ = 0;
+    CloudLibraryViewModel cloud_model_;
+    CloudLibraryPage cloud_page_;
+    size_t cloud_slot_ = 0;
+    size_t before_search_page_ = 0;
+    size_t before_search_slot_ = 0;
+    bool cloud_first_view_ = true;
+    bool resume_cloud_posters_ = false;
     PosterLoader::BatchId cloud_poster_batch_ = 0;
-    std::vector<std::vector<brls::View*>> cloud_navigation_rows_;
+    std::vector<CloudGameCard*> cloud_cards_;
+    std::map<std::string, api::CloudTitle> cloud_metadata_;
+    std::shared_ptr<std::atomic<bool>> cloud_cancel_;
+    bool cloud_metadata_busy_ = false;
 
     int stream_width_ = 1280;
     int stream_height_ = 720;
@@ -76,7 +87,6 @@ private:
     void refreshCloudTitles();
     void rebuildCloudList();
     void prepareConsoleListForReplacement(brls::View* preferred_focus = nullptr);
-    void setCloudListVisible(bool visible);
     void setConsoleListMessage(const std::string& message);
     void setListLoading(const std::string& title, const std::string& detail);
     void setFetchControlsEnabled(bool enabled);
@@ -85,17 +95,17 @@ private:
     void updateRefreshButtonLabel();
     void promptCloudSearch();
     void updateCloudSearchButtonLabel();
-    void selectCloudTab(CloudLibraryFilter filter, bool focus_tab = true);
+    void selectCloudTab(CloudLibraryFilter filter);
     void stepCloudTab(int direction);
     void cycleCloudSort();
-    void loadMoreCloudTitles();
-    void loadPreviousCloudTitles();
+    void changeCloudPage(int direction);
+    void renderCloudPage();
+    void focusCloudCard();
+    void setCloudQuery(std::string query);
     void updateCloudToolbar();
-    brls::View* appendCloudCards(const std::vector<api::CloudTitle>& items,
-                                 size_t start_index);
-    void attachCloudMoreButton(size_t remaining);
-    void attachCloudPreviousSentinel();
-    void rewireCloudNavigation();
+    void requestCloudMetadata();
+    void cancelCloudMetadata();
+    std::vector<brls::View*> cloudToolbarControls() const;
     void confirmSignOut();
     void resetToAuthActivity();
     void refreshCurrentSource();

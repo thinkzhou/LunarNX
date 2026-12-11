@@ -86,6 +86,14 @@ public:
     // product ids from Game Pass "new" sigls feed
     std::vector<std::string> getNewCloudProductIds(HttpClient::CancelCallback cancel = {});
 
+    // Worker-only public catalog lookup. At most one request for 20 missing
+    // products. Apply results by product_id, never by display name or position.
+    // Does not use session credentials or change the account library.
+    static bool needsCloudMetadata(const CloudTitle& title);
+    static std::vector<CloudTitle> fetchCloudPageMetadata(
+        const std::vector<CloudTitle>& page, const std::string& locale,
+        HttpClient::CancelCallback cancel = {}, const std::string& catalog_base_url = {});
+
     // Session management
     std::string createSession(const std::string& server_id, int width = 1280, int height = 720,
                               HttpClient::CancelCallback cancel = {});
