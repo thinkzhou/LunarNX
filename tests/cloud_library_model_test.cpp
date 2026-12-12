@@ -133,6 +133,53 @@ int main() {
     }
     assert(cloudPageFor(26, 2).focusSlot(7) == 1);
 
+    using lunar::ui::CloudLibraryViewModel;
+    using lunar::ui::cloudAnchorFor;
+    using lunar::ui::resolveCloudAnchor;
+    // A late MRU can move a game across page boundaries. The anchor must
+    // survive release of the old model and follow the game's launch ID.
+    std::vector<CloudTitle> games;
+    for (int i = 100; i < 126; ++i) {
+        const auto id = std::to_string(i);
+        games.push_back(title(id.c_str(), id.c_str(), "Studio"));
+    }
+    auto preview = buildCloudLibraryViewModel(
+        games, {}, {}, "", CloudLibraryFilter::All, CloudLibrarySort::RecentFirst);
+    const auto selected = cloudAnchorFor(preview, cloudPageFor(26, 1), 5);
+    assert(selected.index == 17 && selected.title_id == "117");
+    const auto last = cloudAnchorFor(preview, cloudPageFor(26, 2), 11);
+    assert(last.index == 25 && last.title_id == "125");
+    preview = {};
+    auto final = buildCloudLibraryViewModel(
+        games, {games[17]}, {}, "", CloudLibraryFilter::All, CloudLibrarySort::RecentFirst);
+    assert(resolveCloudAnchor(final, selected) == 0);
+    auto results = buildCloudLibraryViewModel(
+        games, {}, {}, "11", CloudLibraryFilter::Recent, CloudLibrarySort::Title);
+    assert(resolveCloudAnchor(results, selected) == 7);
+    assert(resolveCloudAnchor(results, last) == results.items.size() - 1);
+    assert(resolveCloudAnchor({}, selected) == 0);
+    assert(resolveCloudAnchor(final, cloudAnchorFor({}, {}, 9)) == 0);
+    assert(resolveCloudAnchor(all, last) == 1); // visible limit, not total_matches
+
+    CloudLibraryViewModel editions;
+    auto variant = title("TARGET", "Name", "Pub");
+    variant.product_id = "Other";
+    auto exact = variant;
+    exact.product_id = "SKU";
+    auto sibling = exact;
+    sibling.title_id = "Sibling";
+    auto placeholder = exact;
+    placeholder.title_id.clear();
+    editions.items = {sibling, variant, exact, placeholder};
+    assert(resolveCloudAnchor(editions, {"target", "sku", 0}) == 2);
+    assert(resolveCloudAnchor(editions, {"target", "old-sku", 0}) == 1);
+    assert(resolveCloudAnchor(editions, {"deleted", "sku", 1}) == 1);
+    assert(resolveCloudAnchor(editions, {"", "sku", 1}) == 3);
+    editions.items.pop_back();
+    assert(resolveCloudAnchor(editions, {"", "sku", 1}) == 1); // ambiguous editions
+    editions.items.erase(editions.items.begin());
+    assert(resolveCloudAnchor(editions, {"", "sku", 0}) == 1); // unique new target
+    assert(resolveCloudAnchor(editions, {"", "", 1}) == 1);
 
     std::cout << "cloud library model tests passed\n";
     return 0;

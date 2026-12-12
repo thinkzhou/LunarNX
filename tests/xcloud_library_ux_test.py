@@ -76,7 +76,7 @@ def main() -> None:
             "restoreCloudTitlesFromCache" not in cloud_source_body and
             0 <= fetch.find("startNetworkWorker(") <
             fetch.find("prefer_cache && ctrl->restoreCloudTitlesFromCache()") <
-            fetch.find("cache_hit || ctrl->fetchCloudTitles(true)"),
+            fetch.find("cache_hit || ctrl->fetchCloudTitles(true, on_directory, cancelled)"),
             "entering xCloud must try SD on a worker and skip the network on hit")
     require("if (complete && !mock_mode_.load()) saveCloudLibraryCache()" in controller_source
             and "cloud_cache::belongsTo" in controller_source and
@@ -86,7 +86,7 @@ def main() -> None:
             "cloud_catalog_http_ = http;" in main_source and
             "cloud_retry_after_" in main_source,
             "reuse a dedicated page client and back off after missing metadata")
-    require("fetchCloudTitles(true)" in main_source,
+    require("fetchCloudTitles(true, on_directory, cancelled)" in main_source,
             "Refresh Library must remain an explicit live refresh")
 
     require("&complete, have_full_library, !mock_mode_.load()" in controller_source and
@@ -96,6 +96,19 @@ def main() -> None:
             "cloud_cache::clearMetadata(" in controller_source,
             "enable concurrent feeds and account-scoped page persistence on device")
 
+    preview = method_body(main_source, "void MainActivity::showCloudPreview(",
+                          "void MainActivity::finishCloudFetch(")
+    require("request->finished.load()" in preview and "cloud_request_ != request" in preview and
+            "paused_" in preview and "ctrl_->getPreferredGameLanguage() != request->locale" in preview,
+            "never mount a stale, covered or wrong-language preview")
+    require(0 <= api_source.find("if (full && !require_complete && on_directory)") <
+            api_source.find("on_directory(v2_titles)") < api_source.find("parseRecent(mru_started"),
+            "deliver an intact directory before waiting for optional requests")
+    require("cloud_preview_ || resume_cloud_posters_" in main_source and
+            "resolveCloudAnchor(cloud_model_" in main_source and
+            "before_search_ = cloudAnchorFor(" in main_source and
+            "pending_cloud_launch_" in main_source and "cloud_request_->cancelled = true" in main_source,
+            "avoid duplicate page queries, preserve focus and retire catalog work before early play")
     recent_index = api_source.find("parseRecent(mru_started ? recent_feed.take()")
     new_index = api_source.find("parseNew(new_started ? new_feed.take()")
     hydrate_index = api_source.find("hydrateCatalogProducts(hydrate_ids")
@@ -123,7 +136,9 @@ def main() -> None:
         require(labels["clear_cloud_search"].strip() and
                 "L/R" in labels["cloud_navigation_hint"] and
                 "ZL/ZR" in labels["cloud_navigation_hint"] and
-                "123" in labels["cloud_count"].format(123),
+                "123" in labels["cloud_count"].format(123) and
+                "123" in labels["cloud_preview_count"].format(123) and
+                labels["cloud_enriching"] and labels["cloud_enriching_detail"],
                 f"missing cloud navigation or count in {language}")
     require('setImageFromRes("img/platform/xbox.png")' in cloud_card,
             "cloud cards must retain an Xbox placeholder when cover loading fails")

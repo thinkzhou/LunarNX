@@ -457,7 +457,9 @@ bool StreamController::restoreCloudTitlesFromCache() {
     return !cloud_titles_.empty();
 }
 
-bool StreamController::fetchCloudTitles(bool force_refresh) {
+bool StreamController::fetchCloudTitles(bool force_refresh,
+                                        api::XboxApiClient::DirectoryCallback on_directory,
+                                        api::HttpClient::CancelCallback cancelled) {
     std::lock_guard<std::mutex> auth_lock(auth_operation_mutex_);
     auto signout_requested = [this]() {
         return signing_out_.load() ||
@@ -555,8 +557,14 @@ bool StreamController::fetchCloudTitles(bool force_refresh) {
         recent = getRecentCloudTitles();
         newly = getNewCloudTitles();
     }
-    auto titles = api->getHydratedCloudLibrary(&recent, &newly, signout_requested,
-                                               &complete, have_full_library, !mock_mode_.load());
+    // An early Play action can retire the remaining transfers. Do not publish
+    // transient data into controller state or overwrite any disk snapshot.
+    auto stopped = [&] { return signout_requested() || (cancelled && cancelled()); };
+    if (mock_mode_.load()) on_directory = {};
+    auto titles = api->getHydratedCloudLibrary(&recent, &newly, stopped,
+                                               &complete, have_full_library, !mock_mode_.load(),
+                                               std::move(on_directory));
+    if (cancelled && cancelled()) return false;
     std::string api_error = api->getLastError();
     // Keep the last complete library on timeout, including a salvaged JSON
     // prefix or an MRU-only response. Never save those as the full catalog.

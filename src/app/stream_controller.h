@@ -56,7 +56,9 @@ public:
     bool hasCloudTitles() const;
     bool cloudLibraryPartial() const;
     bool loadConsoleCache();
-    bool fetchCloudTitles(bool force_refresh = false);
+    bool fetchCloudTitles(bool force_refresh = false,
+                          api::XboxApiClient::DirectoryCallback on_directory = {},
+                          api::HttpClient::CancelCallback cancelled = {});
     std::vector<api::CloudTitle> getCloudTitles() const;          // full library
     std::vector<api::CloudTitle> getRecentCloudTitles() const;    // recent subset
     std::vector<api::CloudTitle> getNewCloudTitles() const;       // newly added

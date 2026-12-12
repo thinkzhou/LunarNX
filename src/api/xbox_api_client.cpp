@@ -1452,7 +1452,8 @@ private:
 std::vector<CloudTitle> XboxApiClient::getHydratedCloudLibrary(
     std::vector<CloudTitle>* recent_out,
     std::vector<CloudTitle>* new_out,
-    HttpClient::CancelCallback cancel, bool* complete, bool require_complete, bool parallel) {
+    HttpClient::CancelCallback cancel, bool* complete, bool require_complete, bool parallel,
+    DirectoryCallback on_directory) {
     last_error_.clear();
     if (complete) *complete = false;
     std::vector<CloudTitle> previous_recent, previous_new;
@@ -1479,6 +1480,12 @@ std::vector<CloudTitle> XboxApiClient::getHydratedCloudLibrary(
     if (require_complete && !full) return {};
     if (cancel && cancel()) return {};
     const auto v2_end = lunar::diagnosticMonotonicMs();
+    // Only a complete account response is suitable for immediate browsing.
+    // Keep cached refreshes atomic. Never publish repaired or MRU-only data.
+    if (full && !require_complete && on_directory) {
+        on_directory(v2_titles);
+        if (cancel && cancel()) return {};
+    }
     if (parallel && require_complete) start_feeds();
     std::string library_error = last_error_;
     const bool mru_started = recent_feed.started();

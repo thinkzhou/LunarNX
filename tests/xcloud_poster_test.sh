@@ -7,8 +7,10 @@ mkdir -p "$tmp/borealis/core"
 touch "$tmp/borealis.hpp" "$tmp/switch.h" "$tmp/borealis/core/thread.hpp"
 extra=""
 if [[ $# -gt 0 ]]; then
-    extra="-DBASELINE"
     git show "$1:src/ui/poster_loader.cpp" > "$tmp/poster_loader.cpp"
+    if ! grep -q 'decodePoster(' "$tmp/poster_loader.cpp"; then
+        extra="-DBASELINE"
+    fi
 fi
 stb="${STB_DIR:-lib/borealis/library/include/borealis/extern/nanovg}"
 if [[ ! -f "$stb/stb_image.h" ]]; then

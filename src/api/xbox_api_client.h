@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 #include <map>
+#include <functional>
 
 namespace lunar::api {
 
@@ -78,6 +79,9 @@ public:
     std::vector<CloudTitle> getRecentCloudTitles(HttpClient::CancelCallback cancel = {});
     std::vector<CloudTitle> getCloudTitles(HttpClient::CancelCallback cancel = {},
                                            bool* complete = nullptr);
+    // Invoked on the caller's worker before waiting for optional feeds.
+    // The reference is borrowed for the duration of the call only.
+    using DirectoryCallback = std::function<void(const std::vector<CloudTitle>&)>;
     // XStreaming-aligned library: /v2/titles + official productIds + catalog hydration.
     // With parallel=true, cancel may run on multiple workers. The caller
     // must supply a thread-safe predicate. No task outlives this call.
@@ -89,7 +93,8 @@ public:
         std::vector<CloudTitle>* recent_out = nullptr,
         std::vector<CloudTitle>* new_out = nullptr,
         HttpClient::CancelCallback cancel = {}, bool* complete = nullptr,
-        bool require_complete = false, bool parallel = false);
+        bool require_complete = false, bool parallel = false,
+        DirectoryCallback on_directory = {});
     // product ids from Game Pass "new" sigls feed
     std::vector<std::string> getNewCloudProductIds(HttpClient::CancelCallback cancel = {});
 

@@ -5,6 +5,7 @@
 #include "poster_loader.h"
 #include "cloud_library_model.h"
 #include <memory>
+#include <optional>
 #include <atomic>
 #include <chrono>
 #include <map>
@@ -20,6 +21,7 @@ public:
     MainActivity(std::shared_ptr<app::StreamController> ctrl);
     ~MainActivity();
     brls::View* createContentView() override;
+    void onPause() override;
     void onResume() override;
 
 private:
@@ -59,8 +61,26 @@ private:
     CloudLibraryViewModel cloud_model_;
     CloudLibraryPage cloud_page_;
     size_t cloud_slot_ = 0;
-    size_t before_search_page_ = 0;
-    size_t before_search_slot_ = 0;
+    std::optional<CloudLibraryAnchor> before_search_;
+    std::optional<CloudLibraryAnchor> restore_cloud_focus_;
+    // A preview is local to this screen. Only the final snapshot enters the controller.
+    bool cloud_preview_ = false;
+    std::vector<api::CloudTitle> preview_items_;
+    struct CloudRequest {
+        std::string locale;
+        std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+        std::atomic<bool> cancelled{false};
+        std::atomic<bool> finished{false};
+        // Set only on the worker, consumed on the UI thread after completion.
+        bool ok = false;
+        bool cache_hit = false;
+        bool restored_cache = false;
+        std::string error;
+    };
+    std::shared_ptr<CloudRequest> cloud_request_;
+    std::optional<api::CloudTitle> pending_cloud_launch_;
+    bool paused_ = false;
+    bool cloud_finish_deferred_ = false;
     bool cloud_first_view_ = true;
     bool resume_cloud_posters_ = false;
     PosterLoader::BatchId cloud_poster_batch_ = 0;
@@ -90,6 +110,10 @@ private:
     void installStateCallback();
     void installCloudFrameViews(brls::AppletFrame* frame);
     void refreshConsoles();
+    bool canBrowseCloud() const;
+    void clearCloudPreview();
+    void showCloudPreview(const std::shared_ptr<CloudRequest>& request, CloudLibraryViewModel& model);
+    void finishCloudFetch(const std::shared_ptr<CloudRequest>& request);
     void rebuildCloudList();
     void prepareConsoleListForReplacement(brls::View* preferred_focus = nullptr);
     void setConsoleListMessage(const std::string& message);

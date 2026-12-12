@@ -30,6 +30,11 @@ struct FoldedKeys {
         return value;
     }
 
+    bool sameId(const std::string& a, const std::string& b) const {
+        return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(),
+            [this](unsigned char x, unsigned char y) { return bytes[x] == bytes[y]; });
+    }
+
     std::string identity(const api::CloudTitle& title) const {
         if (!title.title_id.empty()) return lower("t:" + title.title_id);
         if (!title.product_id.empty()) return lower("p:" + title.product_id);
@@ -59,6 +64,44 @@ CloudLibraryPage cloudPageFor(size_t total, size_t requested_index) {
 
 size_t CloudLibraryPage::focusSlot(size_t preferred) const {
     return end > begin ? std::min(preferred, end - begin - 1) : 0;
+}
+
+CloudLibraryAnchor cloudAnchorFor(const CloudLibraryViewModel& model,
+                                  const CloudLibraryPage& page, size_t slot) {
+    if (model.items.empty()) return {};
+    const auto visible = cloudPageFor(model.items.size(), page.index);
+    const size_t index = visible.begin + visible.focusSlot(slot);
+    const auto& item = model.items[index];
+    return {item.title_id, item.product_id, index};
+}
+
+size_t resolveCloudAnchor(const CloudLibraryViewModel& model, const CloudLibraryAnchor& anchor) {
+    const auto& items = model.items;
+    if (items.empty()) return 0;
+    const size_t fallback = std::min(anchor.index, items.size() - 1);
+    if (anchor.title_id.empty() && anchor.product_id.empty()) return fallback;
+
+    const FoldedKeys keys;
+    size_t candidate = items.size();
+    bool ambiguous = false;
+    for (size_t i = 0; i < items.size(); ++i) {
+        const auto& item = items[i];
+        if (!anchor.title_id.empty()) {
+            // A sibling launch target can share the SKU. Prefer both IDs,
+            // then the launch ID alone if its store mapping has changed.
+            if (!keys.sameId(anchor.title_id, item.title_id)) continue;
+            if (anchor.product_id.empty() || keys.sameId(anchor.product_id, item.product_id))
+                return i;
+            if (candidate == items.size()) candidate = i;
+        } else if (keys.sameId(anchor.product_id, item.product_id)) {
+            // A product-only row may have gained a launch ID. Never guess
+            // between multiple editions if the original row is gone.
+            if (item.title_id.empty()) return i;
+            if (candidate == items.size()) candidate = i;
+            else if (!keys.sameId(items[candidate].title_id, item.title_id)) ambiguous = true;
+        }
+    }
+    return candidate != items.size() && !ambiguous ? candidate : fallback;
 }
 
 void applyCloudMetadata(api::CloudTitle& title, const api::CloudTitle& update) {
