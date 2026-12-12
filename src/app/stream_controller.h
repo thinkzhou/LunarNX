@@ -50,8 +50,15 @@ public:
     std::string getConsoleFetchError() const;
     bool hasCloudAccess() const;
     bool restoreCloudTitlesFromCache();
+    // Page worker only. Never hold the UI waiting for storage or a refresh.
+    void rememberCloudPageMetadata(const std::string& locale,
+                                   const std::vector<api::CloudTitle>& updates);
+    bool hasCloudTitles() const;
+    bool cloudLibraryPartial() const;
     bool loadConsoleCache();
-    bool fetchCloudTitles(bool force_refresh = false);
+    bool fetchCloudTitles(bool force_refresh = false,
+                          api::XboxApiClient::DirectoryCallback on_directory = {},
+                          api::HttpClient::CancelCallback cancelled = {});
     std::vector<api::CloudTitle> getCloudTitles() const;          // full library
     std::vector<api::CloudTitle> getRecentCloudTitles() const;    // recent subset
     std::vector<api::CloudTitle> getNewCloudTitles() const;       // newly added
@@ -145,8 +152,10 @@ private:
     std::vector<api::CloudTitle> cloud_titles_;
     std::vector<api::CloudTitle> recent_cloud_titles_;
     std::vector<api::CloudTitle> new_cloud_titles_;
+    bool cloud_library_partial_ = false;
     bool loadCloudLibraryCache(bool allow_stale = false);
     void saveCloudLibraryCache() const;
+    void restoreCloudMetadata(const std::string& locale);
     void saveConsoleCache() const;
     std::string last_console_error_;
     std::string last_cloud_title_error_;

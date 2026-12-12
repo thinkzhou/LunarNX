@@ -11,12 +11,11 @@ namespace lunar::ui {
 
 class CloudGameCard : public brls::Box {
 public:
-    using SelectHandler = std::function<void(const api::CloudTitle&)>;
+    using Handler = std::function<void(const api::CloudTitle&)>;
 
-    CloudGameCard(api::CloudTitle title, bool is_new,
-                  PosterLoader::BatchId poster_batch,
-                  SelectHandler on_select);
-
+    CloudGameCard(const api::CloudTitle& title, PosterLoader::BatchId poster_batch,
+                  Handler on_select, Handler on_focus);
+    void updateTitle(const api::CloudTitle& title, PosterLoader::BatchId poster_batch);
     void onFocusGained() override;
     void onFocusLost() override;
 
@@ -24,6 +23,10 @@ private:
     void updateChrome(bool focused);
 
     api::CloudTitle title_;
+    Handler on_focus_;
+    brls::Image* image_ = nullptr;
+    brls::Label* caption_ = nullptr;
+    PosterLoader::BatchId batch_ = 0;
 };
 
 } // namespace lunar::ui

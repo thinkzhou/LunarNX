@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import json
 from pathlib import Path
 
 
@@ -68,35 +69,90 @@ def main() -> None:
         main_source,
         "void MainActivity::setStreamSource",
         "void MainActivity::highlightStreamSource")
-    require("restoreCloudTitlesFromCache" in cloud_source_body,
-            "entering xCloud must restore the disk cache without networking")
-    require("fetchCloudTitles(true)" in main_source,
+    fetch = method_body(main_source, "void MainActivity::refreshCurrentSource(",
+                        "void MainActivity::startConsoleStream(")
+    require("refreshCurrentSource(true)" in cloud_source_body and
+            "hasCloudTitles()" in cloud_source_body and
+            "restoreCloudTitlesFromCache" not in cloud_source_body and
+            0 <= fetch.find("startNetworkWorker(") <
+            fetch.find("prefer_cache && ctrl->restoreCloudTitlesFromCache()") <
+            fetch.find("cache_hit || ctrl->fetchCloudTitles(true, on_directory, cancelled)"),
+            "entering xCloud must try SD on a worker and skip the network on hit")
+    require("if (complete && !mock_mode_.load()) saveCloudLibraryCache()" in controller_source
+            and "cloud_cache::belongsTo" in controller_source and
+            "std::remove(cloud_path.c_str())" in controller_source,
+            "only complete account-owned libraries may persist across sessions")
+    require("fetchCloudPageMetadataWithClient" in main_source and
+            "cloud_catalog_http_ = http;" in main_source and
+            "cloud_retry_after_" in main_source,
+            "reuse a dedicated page client and back off after missing metadata")
+    require("fetchCloudTitles(true, on_directory, cancelled)" in main_source,
             "Refresh Library must remain an explicit live refresh")
 
-    recent_index = api_source.find("recent_raw = getRecentCloudTitles")
-    new_index = api_source.find("auto new_ids = getNewCloudProductIds")
+    require("&complete, have_full_library, !mock_mode_.load()" in controller_source and
+            "ctrl->rememberCloudPageMetadata(locale, updates)" in main_source and
+            "restoreCloudMetadata(expected_locale)" in controller_source and
+            "restoreCloudMetadata(locale)" in controller_source and
+            "cloud_cache::clearMetadata(" in controller_source,
+            "enable concurrent feeds and account-scoped page persistence on device")
+
+    preview = method_body(main_source, "void MainActivity::showCloudPreview(",
+                          "void MainActivity::finishCloudFetch(")
+    require("request->finished.load()" in preview and "cloud_request_ != request" in preview and
+            "paused_" in preview and "ctrl_->getPreferredGameLanguage() != request->locale" in preview,
+            "never mount a stale, covered or wrong-language preview")
+    require(0 <= api_source.find("if (full && !require_complete && on_directory)") <
+            api_source.find("on_directory(v2_titles)") < api_source.find("parseRecent(mru_started"),
+            "deliver an intact directory before waiting for optional requests")
+    require("cloud_preview_ || resume_cloud_posters_" in main_source and
+            "resolveCloudAnchor(cloud_model_" in main_source and
+            "before_search_ = cloudAnchorFor(" in main_source and
+            "pending_cloud_launch_" in main_source and "cloud_request_->cancelled = true" in main_source,
+            "avoid duplicate page queries, preserve focus and retire catalog work before early play")
+    recent_index = api_source.find("parseRecent(mru_started ? recent_feed.take()")
+    new_index = api_source.find("parseNew(new_started ? new_feed.take()")
     hydrate_index = api_source.find("hydrateCatalogProducts(hydrate_ids")
     require(0 <= recent_index < hydrate_index and 0 <= new_index < hydrate_index,
             "recent and new title IDs must be known before catalog hydration")
     require("kMaxCatalogHydrate = 80" in api_source,
             "one catalog request should cover recent, new, and first-screen titles")
-    require("start += 4" in main_source and
-            "cloud_visible_limit_ = 20" in main_header,
-            "the cloud library must use a bounded four-column, 20-item grid")
+    model_header = read("src/ui/cloud_library_model.h")
+    require("kCloudColumns = 6" in model_header and
+            "kCloudPageSize = kCloudColumns * 2" in model_header and
+            "start += kCloudColumns" in main_source,
+            "the cloud library must fit a complete two-row page")
     require("new CloudGameCard" in main_source and
             "PosterLoader::instance().load" in cloud_card,
             "cloud cards must own bounded poster loading")
+    require("new brls::TapGestureRecognizer(this)" in cloud_card and
+            "registerClickAction" in cloud_card and
+            '"lunarnx/common/play"' in cloud_card,
+            "touch and A must use the same cloud card action")
+    require('"lunarnx/main/clear_cloud_search"' in main_source and
+            "workspace_->updateActionHint(brls::ControllerButton::BUTTON_B" in main_source,
+            "B must describe clearing the active search")
+    for language in ("en-US", "zh-Hans", "zh-Hant"):
+        labels = json.loads(read(f"romfs/i18n/{language}/lunarnx.json"))["main"]
+        require(labels["clear_cloud_search"].strip() and
+                "L/R" in labels["cloud_navigation_hint"] and
+                "ZL/ZR" in labels["cloud_navigation_hint"] and
+                "123" in labels["cloud_count"].format(123) and
+                "123" in labels["cloud_preview_count"].format(123) and
+                labels["cloud_enriching"] and labels["cloud_enriching_detail"],
+                f"missing cloud navigation or count in {language}")
     require('setImageFromRes("img/platform/xbox.png")' in cloud_card,
             "cloud cards must retain an Xbox placeholder when cover loading fails")
-    require("image->setWidth(202)" in cloud_card and
-            "image->setHeight(303)" in cloud_card and
+    require("image_->setWidth(132)" in cloud_card and
+            "image_->setHeight(198)" in cloud_card and
             "ImageScalingType::FIT" in cloud_card,
             "portrait store covers must be shown at their full 2:3 aspect ratio")
-    require('setImageFromRes("img/platform/xbox.png");\n    image->setFreeTexture(true)' not in cloud_card,
+    require('setImageFromRes("img/platform/xbox.png");\n    image_->setFreeTexture(true)' not in cloud_card,
             "a card must not claim ownership of the shared Xbox placeholder texture")
     require("replacePosterTexture" in poster_source and
-            poster_source.find("image->setFreeTexture(false)") <
-            poster_source.find("image->setImageFromMem") <
+            "image->setFreeTexture(false)" not in poster_source and
+            "image->setImageFromMem" not in poster_source and
+            0 <= poster_source.find("nvgCreateImageRGBA") <
+            poster_source.find("image->innerSetImage(texture)") <
             poster_source.find("image->setFreeTexture(true)"),
             "poster replacement must preserve the shared placeholder before owning the new texture")
     require("CloudLibraryFilter::Recent" in cloud_model and
@@ -112,11 +168,11 @@ def main() -> None:
             "cloud tabs must default to Recently played and order Recent, New, All")
     require("stepCloudTab(-1)" in main_source and
             "stepCloudTab(1)" in main_source,
-            "ZL/ZR must switch directly between cloud category tabs")
+            "L/R must switch directly between cloud category tabs")
     rebuild_body = method_body(
         main_source,
         "void MainActivity::rebuildCloudList()",
-        "void MainActivity::refreshCloudTitles")
+        "void MainActivity::cancelCloudMetadata")
     safe_replace_body = method_body(
         main_source,
         "void MainActivity::prepareConsoleListForReplacement(",
@@ -127,7 +183,7 @@ def main() -> None:
             "rebuilding a cloud tab must hand focus off before deleting cards")
     require("giveFocus(cloud_search_btn_)" not in rebuild_body,
             "tab changes must not force focus back to Search")
-    for button in ("BUTTON_Y", "BUTTON_LT", "BUTTON_RT", "BUTTON_X"):
+    for button in ("BUTTON_Y", "BUTTON_LB", "BUTTON_RB", "BUTTON_LT", "BUTTON_RT", "BUTTON_X"):
         require(button in main_source,
                 f"cloud library controller shortcut missing: {button}")
     for english_hint in ('"Back"', '"Search"', '"Previous tab"',
@@ -165,23 +221,29 @@ def main() -> None:
             "writeDiskPoster" in poster_source and
             'temporary = path + ".tmp"' in poster_source,
             "poster loading must use a bounded, atomic SD-card cache")
-    require("cloud_page_start_ += 20" in main_source and
-            "std::vector<api::CloudTitle> page_items" in main_source and
-            "appendCloudCards(page_items, 0)" in main_source,
-            "pagination must keep only one 20-card page mounted at a time")
+    page = method_body(main_source, "void MainActivity::changeCloudPage(",
+                       "void MainActivity::focusCloudCard()")
+    require("renderCloudPage();" in page and "hasPrevious()" in page and
+            "hasNext()" in page and "refreshCurrentSource" not in page and
+            "getCloudTitles" not in page and "buildCloudLibraryViewModel" not in page,
+            "paging must only window the stable results and clamp both edges")
     require("setContentOffsetY(0, false)" in main_source and
-            "attachCloudPreviousButton" not in main_source,
-            "forward pagination must reset stale scroll offset without a top previous-page control")
-    require("CloudPageSentinel" in main_source and
-            "loadPreviousCloudTitles" in main_source and
-            "attachCloudPreviousSentinel" in main_source,
-            "the bounded cloud window must navigate continuously in both directions")
+            "CloudPageSentinel" not in main_source and
+            "changeCloudPage(-1)" in main_source and "changeCloudPage(1)" in main_source,
+            "page boundaries must use explicit controls, never hidden focus targets")
     require("wireVerticalGridNavigation" in grid_navigation and
             "setCustomNavigationRoute" in grid_navigation and
-            "rewireCloudNavigation" in main_source,
-            "cloud rows must use explicit vertical focus routes")
-    require("cloud_navigation_rows_.push_back" in main_source,
-            "every appended card row must participate in focus routing")
+            "wireVerticalGridNavigation(rows)" in main_source and
+            "rows.back().push_back(card)" in main_source,
+            "all mounted cards must participate in focus routing")
+    require("fetchCloudPageMetadata" in main_source and
+            "cloud_metadata_busy_" in main_source and
+            "cancelCloudMetadata();" in safe_replace_body and
+            "cloud_cards_[i]->updateTitle" in main_source,
+            "missing page metadata must be coalesced, cancellable and applied in place")
+    require("{&titles, &recent, &newly}" in rebuild_body,
+            "late launch IDs must be applied consistently to every category")
+    require("FORTNITE" not in main_source, "do not inject test titles into the library")
     require('brls::getStr("lunarnx/main/cloud_grid_hint")' not in main_source and
             '"lunarnx/main/sort_by"' in main_source,
             "the grid must avoid duplicate controller hints and distinguish sorting from tabs")
@@ -207,10 +269,10 @@ def main() -> None:
     queue_insert = load_body.find("g_queue.push_back")
     require(0 <= batch_guard < pointer_lock < queue_insert,
             "poster views must be generation-checked and locked before queueing")
-    require("isBatchCurrent" in poster_source and
-            poster_source.find("isBatchCurrent") <
-            poster_source.find("image->setImageFromMem"),
-            "stale poster callbacks must not write to replaced image views")
+    require(0 <= poster_source.find("decodePoster(*body)") <
+            poster_source.find("runOnUiAndWait([ready, batch]") <
+            poster_source.find("isBatchCurrent(batch)) replacePosterTexture"),
+            "only worker-decoded pixels from the current batch may reach the GPU")
     require("poster_batch" in main_source and
             "PosterLoader::BatchId poster_batch" in cloud_card,
             "cloud cards must retain the originating poster batch")
@@ -230,14 +292,14 @@ def main() -> None:
         ("void MainActivity::setListLoading",
          "void MainActivity::setFetchControlsEnabled"),
         ("void MainActivity::rebuildCloudList()",
-         "void MainActivity::refreshCloudTitles"),
+         "void MainActivity::cancelCloudMetadata"),
     ):
         body = method_body(main_source, signature, next_signature)
         require(body.find("PosterLoader::instance().beginBatch()") <
                 body.find("prepareConsoleListForReplacement("),
                 f"{signature} must invalidate poster jobs before clearing views")
     require("console_list_->clearViews()" in safe_replace_body and
-            "cloud_navigation_rows_.clear()" in safe_replace_body,
+            "cloud_cards_.clear()" in safe_replace_body,
             "centralized list replacement must clear views and stale navigation pointers")
 
     print("xCloud library UX tests passed")
