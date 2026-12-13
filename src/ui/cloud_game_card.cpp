@@ -7,6 +7,14 @@
 
 namespace lunar::ui {
 
+namespace {
+// Some Borealis teardown paths destroy a card without replacing its page.
+class PosterImage final : public brls::Image {
+public:
+    ~PosterImage() override { PosterLoader::instance().release(this); }
+};
+} // namespace
+
 CloudGameCard::CloudGameCard(const api::CloudTitle& title,
                              PosterLoader::BatchId poster_batch,
                              Handler on_select, Handler on_focus)
@@ -22,7 +30,7 @@ CloudGameCard::CloudGameCard(const api::CloudTitle& title,
     setFocusable(true);
     setHideHighlight(true);
 
-    image_ = new brls::Image();
+    image_ = new PosterImage();
     image_->setWidth(132);
     image_->setHeight(198);
     image_->setCornerRadius(7);
@@ -70,6 +78,13 @@ void CloudGameCard::updateTitle(const api::CloudTitle& title,
         // metadata response can enable launch without moving focus.
         if (action_changed) brls::Application::getGlobalHintsUpdateEvent()->fire();
         if (on_focus_) on_focus_(title_);
+    }
+}
+
+void CloudGameCard::releasePoster(bool restore_badge) {
+    PosterLoader::instance().release(image_);
+    if (restore_badge && image_->getTexture() == 0) {
+        image_->setImageFromRes("img/platform/xbox.png");
     }
 }
 

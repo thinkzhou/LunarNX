@@ -83,6 +83,8 @@ MainActivity::MainActivity(std::shared_ptr<app::StreamController> ctrl) : ctrl_(
 MainActivity::~MainActivity() {
     alive_->store(false);
     PosterLoader::instance().beginBatch();
+    for (auto* card : cloud_cards_) card->releasePoster();
+    PosterLoader::instance().trim();
     cancelCloudMetadata();
     if (connecting_->load()) {
         auto ctrl = ctrl_;
@@ -1037,7 +1039,11 @@ void MainActivity::prepareConsoleListForReplacement(brls::View* preferred_focus)
 
     // Clear routes even for hidden tabs before detaching dynamic views.
     cancelCloudMetadata();
+    // Retire bindings before delayed view destruction so the next page
+    // can reuse them immediately, while no jobs hold a stale view lock.
+    for (auto* card : cloud_cards_) card->releasePoster();
     cloud_cards_.clear();
+    if (stream_source_ != StreamSource::Cloud) PosterLoader::instance().trim();
     if (cloud_toolbar_) {
         wireVerticalGridNavigation({{refresh_btn_, cloud_search_btn_},
                                     cloudToolbarControls()});
@@ -1568,6 +1574,8 @@ void MainActivity::startCloudTitleStream(const std::string& title_id,
     cancelCloudMetadata();
     resume_cloud_posters_ = true;
     PosterLoader::instance().beginBatch();
+    for (auto* card : cloud_cards_) card->releasePoster(true);
+    PosterLoader::instance().trim();
 
     status_->setText(brls::getStr("lunarnx/main/starting_xcloud", title_name));
 

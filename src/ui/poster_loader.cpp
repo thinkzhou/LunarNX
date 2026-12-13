@@ -1,5 +1,6 @@
 #include "poster_loader.h"
 #include "poster_decode.h"
+#include "poster_texture_cache.h"
 
 #include "../api/http_client.h"
 #include "../common.h"
@@ -7,6 +8,8 @@
 #include "../platform/network_worker.h"
 
 #include <algorithm>
+#include <array>
+#include <string_view>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -19,6 +22,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -36,21 +40,22 @@ namespace lunar::ui {
 namespace {
 
 struct PosterJob {
-    brls::Image* image = nullptr;
+    std::vector<brls::Image*> views;
     std::string url;
-    uint32_t seq = 0;
     PosterLoader::BatchId batch = 0;
 };
 
-std::mutex g_mutex;
+using Job = std::shared_ptr<PosterJob>;
+using Clock = std::chrono::steady_clock;
+constexpr size_t kWorkers = 2;
+std::mutex g_mutex, g_prepare, g_disk_writer;
 std::condition_variable g_worker_idle;
-std::deque<PosterJob> g_queue;
-bool g_running = false;
-// The UI owns this lock, even while the worker fetches the bytes. Batches
-// or shutdown can release it without waiting for another brls::sync tick.
-brls::Image* g_active_image = nullptr;
+std::deque<Job> g_queue;
+std::array<Job, kWorkers> g_active;
+size_t g_running = 0;
+Clock::time_point g_serial_until{};
+PosterTextureCache g_textures;
 std::atomic<bool> g_shutting_down{false};
-std::atomic<uint32_t> g_seq{0};
 PosterLoader::BatchId g_batch = 0;
 
 constexpr size_t kPosterMemoryCacheLimit = 8 * 1024 * 1024;
@@ -66,7 +71,7 @@ struct CachedPoster {
 std::unordered_map<std::string, CachedPoster> g_memory_cache;
 size_t g_memory_cache_bytes = 0;
 uint64_t g_cache_access = 0;
-// Only the serial worker writes covers. Account bytes conservatively between
+// Only the serialized SD writer adds covers. Account bytes conservatively between
 // scans (overwrites or corrupt-file removal can only lower the real total).
 std::optional<uint64_t> g_disk_cache_bytes;
 bool isBatchCurrent(PosterLoader::BatchId batch);
@@ -136,7 +141,12 @@ bool reserveDiskPosterSpace(size_t incoming, PosterLoader::BatchId batch) {
     uint64_t total = 0;
     bool complete = true;
     while (auto* item = readdir(directory)) {
-        if (item->d_name[0] == '.') continue;
+        // Only prune cache entries written by this loader. Leave any
+        // unrelated files and temporary writes alone.
+        std::string_view filename(item->d_name);
+        if (filename.size() != 20 || filename.substr(16) != ".img" ||
+            filename.substr(0, 16).find_first_not_of("0123456789abcdef") !=
+                std::string_view::npos) continue;
         if (!isBatchCurrent(batch)) {
             complete = false;
             break;
@@ -235,26 +245,58 @@ bool isBatchCurrent(PosterLoader::BatchId batch) {
     return batch != 0 && batch == g_batch;
 }
 
-void replacePosterTexture(brls::Image* image, const DecodedPoster& poster) {
-    // Only the UI thread touches NanoVG. Keep the existing ownership flag
-    // until innerSetImage has released the old texture (if owned).
-    const auto start = std::chrono::steady_clock::now();
-    auto* context = brls::Application::getNVGContext();
-    if (!context) return;
-    const int texture = nvgCreateImageRGBA(context, poster.width, poster.height, 0, poster.rgba.get());
-    if (texture <= 0) return;
-    image->innerSetImage(texture);
-    image->setFreeTexture(true);
-    const auto elapsed = std::chrono::steady_clock::now() - start;
-    lunar::diagnosticLog("xcloud-perf", "poster_apply_us=%lld width=%d height=%d",
-        static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count()),
-        poster.width, poster.height);
+void unlockViews(std::vector<brls::Image*>& views) {
+    for (auto* view : views) view->ptrUnlock();
+    views.clear();
 }
 
-void unlockJob(PosterJob& job) {
-    if (!job.image) return;
-    job.image->ptrUnlock();
-    job.image = nullptr;
+// Only the UI thread removes views from a job. Workers access the list only
+// under g_mutex, never dereference it, and keep no other raw view references.
+void unsubscribe(brls::Image* view) {
+    size_t unlock = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        auto remove = [&](const Job& job) {
+            if (!job) return;
+            auto it = std::find(job->views.begin(), job->views.end(), view);
+            if (it != job->views.end()) {
+                job->views.erase(it);
+                ++unlock;
+            }
+        };
+        for (const auto& job : g_active) remove(job);
+        for (auto it = g_queue.begin(); it != g_queue.end();) {
+            remove(*it);
+            if ((*it)->views.empty()) it = g_queue.erase(it);
+            else ++it;
+        }
+    }
+    for (size_t i = 0; i < unlock; ++i) view->ptrUnlock();
+}
+
+void deliver(const Job& job, const DecodedPoster& poster) {
+    std::vector<brls::Image*> views;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        views.swap(job->views);
+    }
+    if (views.empty()) return;
+    try {
+        if (poster.rgba && isBatchCurrent(job->batch)) {
+            const auto start = std::chrono::steady_clock::now();
+            const int texture = g_textures.acquire(job->url, &poster);
+            if (texture) for (auto* view : views) g_textures.bind(view, texture);
+            const auto elapsed = std::chrono::steady_clock::now() - start;
+            lunar::diagnosticLog("xcloud-perf", "poster_apply_us=%lld width=%d height=%d views=%zu ok=%d",
+                static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count()),
+                poster.width, poster.height, views.size(), texture != 0);
+        }
+    } catch (...) {
+        // A failed GPU allocation must not strand the view locks or leave
+        // the worker waiting for a callback that has already run.
+        lunar::diagnosticLog("poster", "failed to apply poster");
+    }
+    unlockViews(views);
 }
 
 struct UiCompletion {
@@ -280,114 +322,151 @@ bool runOnUiAndWait(std::function<void()> action) {
     return completion->done && !g_shutting_down.load();
 }
 
-void markWorkerIdle() {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    g_running = false;
-    g_worker_idle.notify_all();
+using PosterHttp = std::optional<lunar::api::HttpClient>;
+
+DecodedPoster preparePoster(const Job& job, PosterHttp& client,
+                            std::shared_ptr<const std::string>& pending_write) {
+    const auto cancelled = [&] {
+        if (g_shutting_down.load() || lunar::platform::networkWorkersShuttingDown()) return true;
+        std::lock_guard<std::mutex> lock(g_mutex);
+        return job->batch != g_batch || job->views.empty();
+    };
+    const auto& url = job->url;
+    const auto decode = [&](const std::shared_ptr<const std::string>& body) -> DecodedPoster {
+        if (!body || cancelled()) return {};
+        const auto start = Clock::now();
+        auto poster = decodePoster(*body);
+        lunar::diagnosticLog("xcloud-perf", "poster_decode_us=%lld bytes=%zu ok=%d",
+            static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(
+                Clock::now() - start).count()), body->size(), poster.rgba ? 1 : 0);
+        return poster;
+    };
+    {
+        // One decoder and one compressed cache. Never hold this mutex
+        // during HTTP, a UI wait, directory traversal or a disk write.
+        std::lock_guard<std::mutex> prepare(g_prepare);
+        if (cancelled()) return {};
+        if (auto body = findCachedPosterLocked(url)) return decode(body);
+        if (auto body = readDiskPoster(url)) {
+            auto poster = decode(body);
+            if (cancelled()) return {};
+            if (poster.rgba) {
+                cachePosterLocked(url, body);
+                return poster;
+            }
+            std::remove(cachedPosterPath(url).c_str());
+        }
+    }
+    if (cancelled()) return {};
+    if (!client) {
+        client.emplace();
+        client->requireXboxTls();
+        client->setTransferTimeoutMs(6000);
+        client->setResponseLimitBytes(kMaximumPosterBytes);
+    }
+    const auto start = Clock::now();
+    auto resp = client->get(url, {{"Accept", "image/jpeg, image/png"}}, cancelled);
+    if (cancelled()) return {};
+    const auto elapsed = Clock::now() - start;
+    const bool backoff = resp.network_error || resp.status_code == 429 || resp.status_code >= 500;
+    if (backoff) {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        g_serial_until = Clock::now() + std::chrono::seconds(30);
+    }
+    lunar::diagnosticLog("xcloud-perf", "poster_get_ms=%lld bytes=%zu status=%d backoff=%d",
+        static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count()),
+        resp.body.size(), resp.status_code, backoff);
+    if (resp.network_error || resp.status_code != 200 ||
+        resp.body.size() > kMaximumPosterBytes || !hasImageSignature(resp.body)) return {};
+
+    auto body = std::make_shared<const std::string>(std::move(resp.body));
+    std::lock_guard<std::mutex> prepare(g_prepare);
+    auto poster = decode(body);
+    if (poster.rgba && !cancelled()) {
+        cachePosterLocked(url, body);
+        pending_write = std::move(body);
+    }
+    return poster;
 }
 
 void runQueueWorker() {
-    // A warm page creates no HTTP client. Misses on the same worker can
-    // reuse curl's connection and DNS caches without sharing across threads.
-    std::optional<lunar::api::HttpClient> client;
-    while (true) {
-        PosterJob job;
-        std::shared_ptr<const std::string> body;
+    PosterHttp client;
+    Job job;
+    for (;;) {
         {
             std::lock_guard<std::mutex> lock(g_mutex);
-            if (g_shutting_down.load() || g_queue.empty()) {
-                g_running = false;
+            if (job) {
+                for (auto& slot : g_active) if (slot == job) slot.reset();
+            }
+            if (g_shutting_down.load() || g_queue.empty() ||
+                (g_running > 1 && Clock::now() < g_serial_until)) {
+                --g_running;
                 g_worker_idle.notify_all();
                 return;
             }
             job = std::move(g_queue.front());
             g_queue.pop_front();
-            g_active_image = job.image;
-        }
-        const auto batch = job.batch;
-        const auto cancelled = [batch]() {
-            return g_shutting_down.load() || !isBatchCurrent(batch) ||
-                   lunar::platform::networkWorkersShuttingDown();
-        };
-        const auto url = posterThumbnailUrl(job.url);
-        {
-            std::lock_guard<std::mutex> lock(g_mutex);
-            body = findCachedPosterLocked(url);
-        }
-        const bool memory_hit = static_cast<bool>(body);
-        if (!body && !cancelled()) body = readDiskPoster(url);
-        auto decode = [&]() -> DecodedPoster {
-            if (!body || cancelled()) return {};
-            const auto start = std::chrono::steady_clock::now();
-            auto poster = decodePoster(*body);
-            const auto elapsed = std::chrono::steady_clock::now() - start;
-            lunar::diagnosticLog("xcloud-perf", "poster_decode_us=%lld bytes=%zu ok=%d",
-                static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count()),
-                body->size(), poster.rgba ? 1 : 0);
-            return poster;
-        };
-
-        auto poster = decode();
-        if (!poster.rgba && !memory_hit && !cancelled()) {
-            // A cache file written by an older build may have only a
-            // plausible signature. Retry it once and never save invalid data.
-            if (body) std::remove(cachedPosterPath(url).c_str());
-            if (!client) client.emplace().setResponseLimitBytes(kMaximumPosterBytes);
-            auto& http = *client;
-            auto resp = http.get(url, {{"Accept", "image/jpeg, image/png"}}, cancelled);
-            if (!cancelled() && !resp.network_error && resp.status_code == 200 &&
-                resp.body.size() <= kMaximumPosterBytes && hasImageSignature(resp.body)) {
-                body = std::make_shared<const std::string>(std::move(resp.body));
-                poster = decode();
-                if (poster.rgba && !cancelled()) writeDiskPoster(url, *body, batch);
+            for (auto& slot : g_active) {
+                if (!slot) { slot = job; break; }
             }
         }
-        if (poster.rgba && !memory_hit && !cancelled()) {
-            std::lock_guard<std::mutex> lock(g_mutex);
-            cachePosterLocked(url, body);
+        std::shared_ptr<DecodedPoster> ready;
+        std::shared_ptr<const std::string> pending_write;
+        try {
+            ready = std::make_shared<DecodedPoster>(preparePoster(job, client, pending_write));
+        } catch (...) {
+            lunar::diagnosticLog("poster", "failed to prepare poster");
         }
-
-        // beginBatch/shutdown already returned the active image lock on the UI.
-        if (!isBatchCurrent(batch)) continue;
-        auto ready = std::make_shared<DecodedPoster>(std::move(poster));
-        if (!runOnUiAndWait([ready, batch]() {
-            brls::Image* image;
-            {
-                std::lock_guard<std::mutex> lock(g_mutex);
-                image = std::exchange(g_active_image, nullptr);
+        // Stale bindings were already removed by beginBatch on the UI thread.
+        bool completed = false;
+        while (!g_shutting_down.load() && isBatchCurrent(job->batch)) {
+            try {
+                completed = runOnUiAndWait([ready, job] {
+                    if (ready) deliver(job, *ready);
+                    else deliver(job, DecodedPoster{});
+                });
+                break;
+            } catch (...) {
+                // Even queuing the UI callback can fail under memory pressure.
+                // Drop the allocation and retry just the unlock on the UI.
+                // A page change or shutdown releases the views instead.
+                ready.reset();
+                pending_write.reset();
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
             }
-            if (!image) return;
-            if (ready->rgba && isBatchCurrent(batch)) replacePosterTexture(image, *ready);
-            image->ptrUnlock();
-        })) {
-            markWorkerIdle();
-            return;
+        }
+        ready.reset();
+        // Let the UI and the next decode proceed before the first SD scan.
+        // Keep at most one pending body per worker. A new page can interrupt
+        // both the walk and the commit without losing the in-memory copy.
+        if (!completed || !pending_write) continue;
+        try {
+            std::lock_guard<std::mutex> writer(g_disk_writer);
+            if (isBatchCurrent(job->batch))
+                writeDiskPoster(job->url, *pending_write, job->batch);
+        } catch (...) {
+            lunar::diagnosticLog("poster", "skipped SD cache write");
         }
     }
 }
 
 void startQueueWorker() {
-    const bool started = lunar::platform::startNetworkWorker(
-        "poster-load",
-        []() { runQueueWorker(); },
-        1 * 1024 * 1024);
-    if (!started) {
-        std::deque<PosterJob> failed;
-        {
-            std::lock_guard<std::mutex> lock(g_mutex);
-            g_running = false;
-            g_worker_idle.notify_all();
-            failed.swap(g_queue);
-        }
-        for (auto& job : failed) {
-            if (job.image) {
-                job.image->ptrUnlock();
-                job.image = nullptr;
-            }
-        }
-        lunar::diagnosticLog("poster", "queue worker start failed jobs=%zu",
-                             failed.size());
+    bool started = false;
+    try {
+        started = lunar::platform::startNetworkWorker("poster-load", runQueueWorker, 1024 * 1024);
+    } catch (...) {
+        lunar::diagnosticLog("poster", "worker allocation failed");
     }
+    if (started) return;
+    std::deque<Job> failed;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        g_serial_until = Clock::now() + std::chrono::seconds(30);
+        if (--g_running == 0) failed.swap(g_queue);
+        g_worker_idle.notify_all();
+    }
+    for (auto& job : failed) unlockViews(job->views);
+    lunar::diagnosticLog("poster", "queue worker start failed jobs=%zu", failed.size());
 }
 
 } // namespace
@@ -400,91 +479,94 @@ PosterLoader& PosterLoader::instance() {
 #ifdef __SWITCH__
 
 PosterLoader::BatchId PosterLoader::beginBatch() {
-    std::deque<PosterJob> cancelled;
-    BatchId batch = 0;
+    std::deque<Job> cancelled;
+    std::array<std::vector<brls::Image*>, kWorkers> active;
+    BatchId batch;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         if (g_shutting_down.load()) return 0;
         batch = ++g_batch;
         if (batch == 0) batch = ++g_batch;
-        if (g_active_image) std::exchange(g_active_image, nullptr)->ptrUnlock();
+        for (size_t i = 0; i < kWorkers; ++i) {
+            if (g_active[i]) active[i].swap(g_active[i]->views);
+        }
         cancelled.swap(g_queue);
     }
-
-    for (auto& job : cancelled) {
-        lunar::diagnosticLog("poster", "cancel queued seq=%u batch=%u",
-                             job.seq, job.batch);
-        job.image->ptrUnlock();
-        job.image = nullptr;
-    }
-    lunar::diagnosticLog("poster", "begin batch=%u cancelled=%zu",
-                         batch, cancelled.size());
+    for (auto& views : active) unlockViews(views);
+    for (auto& job : cancelled) unlockViews(job->views);
+    lunar::diagnosticLog("poster", "begin batch=%u cancelled=%zu", batch, cancelled.size());
     return batch;
 }
 
 void PosterLoader::load(brls::Image* view, const std::string& url, BatchId batch) {
-    if (!view || url.empty()) return;
-    const uint32_t seq = ++g_seq;
+    if (!view || url.empty() || g_shutting_down.load() || !isBatchCurrent(batch)) return;
+    const auto key = posterThumbnailUrl(url);
+    unsubscribe(view);
+    if (const int texture = g_textures.acquire(key)) {
+        g_textures.bind(view, texture);
+        lunar::diagnosticLog("xcloud-perf", "poster_texture_hit=1 batch=%u", batch);
+        return;
+    }
+
     bool start_worker = false;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
-        if (g_shutting_down.load() || batch == 0 || batch != g_batch) {
-            lunar::diagnosticLog("poster", "ignore stale enqueue seq=%u batch=%u current=%u",
-                                 seq, batch, g_batch);
-            return;
-        }
-
+        if (g_shutting_down.load() || batch != g_batch) return;
+        // Multiple editions can share the same artwork. Keep one HTTP request,
+        // decode and GPU upload, while retaining each waiting view separately.
+        auto subscribe = [&](const Job& job) {
+            if (!job || job->batch != batch || job->views.empty() || job->url != key) return false;
+            job->views.push_back(view);
+            view->ptrLock();
+            return true;
+        };
+        for (const auto& job : g_active) if (subscribe(job)) return;
+        for (const auto& job : g_queue) if (subscribe(job)) return;
+        auto job = std::make_shared<PosterJob>();
+        job->batch = batch;
+        job->url = key;
+        job->views.push_back(view);
+        g_queue.push_back(std::move(job));
         view->ptrLock();
-        g_queue.push_back(PosterJob{view, url, seq, batch});
-        if (!g_running) {
-            g_running = true;
+        if (!g_running || (g_running < kWorkers && Clock::now() >= g_serial_until)) {
+            ++g_running;
             start_worker = true;
         }
     }
     if (start_worker) startQueueWorker();
 }
 
+void PosterLoader::release(brls::Image* view) {
+    if (!view) return;
+    unsubscribe(view);
+    g_textures.release(view);
+}
+
 void PosterLoader::clear(brls::Image* view) {
     if (!view) return;
-    // Remove pending jobs for this image.
-    std::deque<PosterJob> removed;
-    {
-        std::lock_guard<std::mutex> lock(g_mutex);
-        if (g_active_image == view) std::exchange(g_active_image, nullptr)->ptrUnlock();
-        std::deque<PosterJob> kept;
-        while (!g_queue.empty()) {
-            auto job = std::move(g_queue.front());
-            g_queue.pop_front();
-            if (job.image == view) removed.push_back(std::move(job));
-            else kept.push_back(std::move(job));
-        }
-        g_queue.swap(kept);
-    }
-    for (auto& job : removed) unlockJob(job);
+    release(view);
+    if (view->getTexture() > 0 && !view->getFreeTexture())
+        brls::TextureCache::instance().removeCache(view->getTexture());
     view->clear();
+}
+
+void PosterLoader::trim() {
+    g_textures.trim();
 }
 
 #endif
 
 void PosterLoader::shutdown() {
-    std::deque<PosterJob> cancelled;
-    {
-        std::lock_guard<std::mutex> lock(g_mutex);
-        g_shutting_down = true;
-        ++g_batch;
-        if (g_active_image) std::exchange(g_active_image, nullptr)->ptrUnlock();
-        cancelled.swap(g_queue);
-    }
-    // Wake a worker blocked waiting for its UI completion. During Borealis'
-    // exit event no more sync callbacks are executed, so waiting here would
-    // otherwise deadlock the UI thread immediately before view destruction.
-    g_worker_idle.notify_all();
-    for (auto& job : cancelled) unlockJob(job);
-
+    // Exit runs on the UI thread. First return all pointer locks, then stop
+    // workers. No late sync callback is required for this wait to complete.
+    beginBatch();
     std::unique_lock<std::mutex> lock(g_mutex);
-    g_worker_idle.wait(lock, []() { return !g_running; });
+    g_shutting_down = true;
+    g_worker_idle.wait(lock, [] { return !g_running; });
+    lock.unlock();
     g_memory_cache.clear();
     g_memory_cache_bytes = 0;
+    g_textures.trim();
 }
 
 } // namespace lunar::ui

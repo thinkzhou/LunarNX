@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Desktop-only. Pass an optional pre-optimization PR commit (e.g. 027ede9).
-# Requires C/C++17, libcurl development files, Python 3 and vendored cJSON.
+# Requires C/C++17, libcurl development files, Python 3, OpenSSL CLI and vendored cJSON.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 work=$(mktemp -d)
@@ -35,6 +35,8 @@ c++ "${flags[@]}" tests/cloud_library_model_test.cpp src/ui/cloud_library_model.
 c++ "${flags[@]}" tests/xcloud_metadata_store_test.cpp -o "$work/store"
 "$work/store"
 bash tests/xcloud_poster_test.sh
+python3 tests/xcloud_poster_latency_test.py
+python3 tests/xcloud_tls_test.py
 python3 tests/xcloud_latency_test.py
 python3 tests/xcloud_http_reuse_test.py
 python3 tests/xcloud_library_ux_test.py

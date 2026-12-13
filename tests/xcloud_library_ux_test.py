@@ -148,13 +148,14 @@ def main() -> None:
             "portrait store covers must be shown at their full 2:3 aspect ratio")
     require('setImageFromRes("img/platform/xbox.png");\n    image_->setFreeTexture(true)' not in cloud_card,
             "a card must not claim ownership of the shared Xbox placeholder texture")
-    require("replacePosterTexture" in poster_source and
-            "image->setFreeTexture(false)" not in poster_source and
-            "image->setImageFromMem" not in poster_source and
-            0 <= poster_source.find("nvgCreateImageRGBA") <
-            poster_source.find("image->innerSetImage(texture)") <
-            poster_source.find("image->setFreeTexture(true)"),
-            "poster replacement must preserve the shared placeholder before owning the new texture")
+    textures = read("src/ui/poster_texture_cache.h")
+    require("image->setImageFromMem" not in poster_source and
+            0 <= textures.find("nvgCreateImageRGBA") < textures.find("nvgDeleteImage") and
+            0 <= textures.find("removeCache(old)") < textures.find("view->innerSetImage(handle)") <
+            textures.find("view->setFreeTexture(false)") and
+            "std::array<Slot, 24>" in textures and "!slot.bindings" in textures and
+            "card->releasePoster()" in main_source and "card->releasePoster(true)" in main_source,
+            "the pool must own its handles and release placeholder and card references")
     require("CloudLibraryFilter::Recent" in cloud_model and
             "CloudLibrarySort::RecentFirst" in cloud_model,
             "cloud filtering and sorting must remain in the testable model")
@@ -200,7 +201,7 @@ def main() -> None:
         require(parameter in poster_source,
                 f"poster thumbnail URL is missing {parameter}")
     require(poster_source.find("posterThumbnailUrl") <
-            poster_source.find("http.get("),
+            poster_source.find("client->get("),
             "poster URL must be resized before the HTTP request")
     require("kPosterMemoryCacheLimit = 8 * 1024 * 1024" in poster_source and
             "findCachedPosterLocked" in poster_source and
@@ -209,10 +210,10 @@ def main() -> None:
     require("g_queue.size() >= 32" not in poster_source,
             "loading more than 32 games must not discard leading poster jobs")
     require("void runQueueWorker()" in poster_source and
-            "while (true)" in poster_source and
+            "for (;;)" in poster_source and "kWorkers = 2" in poster_source and
             "finishAndContinue" not in poster_source,
-            "one persistent worker must drain a poster batch without racing detached thread teardown")
-    require(poster_source.count('startNetworkWorker(\n        "poster-load"') == 1,
+            "bounded workers must drain a poster batch without racing detached thread teardown")
+    require(poster_source.count('startNetworkWorker("poster-load"') == 1,
             "poster loading must not create one detached worker per cover")
     require("kMaximumPosterBytes = 1024 * 1024" in poster_source,
             "resized covers may use up to one MiB without accepting full-size images")
@@ -258,20 +259,20 @@ def main() -> None:
         "PosterLoader::BatchId PosterLoader::beginBatch()",
         "void PosterLoader::load")
     require("g_queue" in begin_batch_body and
-            "ptrUnlock" in begin_batch_body,
+            "unlockViews" in begin_batch_body and "g_active" in begin_batch_body,
             "starting a new poster batch must unlock and cancel queued views")
     load_body = method_body(
         poster_source,
         "void PosterLoader::load",
         "void PosterLoader::clear")
-    batch_guard = load_body.find("batch != g_batch")
-    pointer_lock = load_body.find("view->ptrLock()")
-    queue_insert = load_body.find("g_queue.push_back")
-    require(0 <= batch_guard < pointer_lock < queue_insert,
-            "poster views must be generation-checked and locked before queueing")
+    require(0 <= load_body.find("!isBatchCurrent(batch)") < load_body.find("g_textures.acquire(key)") <
+            load_body.find("batch != g_batch") < load_body.find("g_queue.push_back") <
+            load_body.rfind("view->ptrLock()") < load_body.find("startQueueWorker()") and
+            "if (subscribe(job)) return" in load_body,
+            "bind cached and coalesced posters only to current, protected views")
     require(0 <= poster_source.find("decodePoster(*body)") <
-            poster_source.find("runOnUiAndWait([ready, batch]") <
-            poster_source.find("isBatchCurrent(batch)) replacePosterTexture"),
+            poster_source.find("runOnUiAndWait([ready, job]") and
+            "poster.rgba && isBatchCurrent(job->batch)" in poster_source,
             "only worker-decoded pixels from the current batch may reach the GPU")
     require("poster_batch" in main_source and
             "PosterLoader::BatchId poster_batch" in cloud_card,

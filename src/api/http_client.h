@@ -34,6 +34,11 @@ public:
                      CancelCallback cancel = {});
 
     void setDefaultHeader(const std::string& key, const std::string& value);
+    // Keep Xbox verification independent of other clients' build defaults.
+    void requireXboxTls() {
+        std::lock_guard<std::timed_mutex> lock(mutex_);
+        xbox_tls_ = true;
+    }
     // Optional deadline per transfer on a dedicated handle. A zero
     // value uses the normal build timeout. Cannot extend the build timeout.
     void setTransferTimeoutMs(long limit) {
@@ -51,6 +56,7 @@ private:
     void* curl_handle_ = nullptr;
     std::string body_buf_;
     long timeout_ms_ = 0;
+    bool xbox_tls_ = false;
     std::size_t response_limit_ = std::string::npos;
     std::map<std::string, std::string> resp_headers_;
     std::timed_mutex mutex_;

@@ -293,7 +293,9 @@ std::vector<XboxConsole> parseXccsConsoleList(const std::string& body, std::stri
 XboxApiClient::XboxApiClient(HttpClient& http, const std::string& web_token,
                                const std::string& user_hash, const std::string& gssv_token)
     : http_(http), web_token_(web_token), user_hash_(user_hash), gssv_token_(gssv_token),
-      base_url_(constants::GSSV_HOME_BASE) {}
+      base_url_(constants::GSSV_HOME_BASE) {
+    http_.requireXboxTls();
+}
 
 void XboxApiClient::setBaseUrl(const std::string& base_url) {
     base_url_ = base_url;
@@ -1404,6 +1406,7 @@ public:
     template<class Download>
     void start(const char* name, long timeout_ms, Download download) try {
         client_.emplace().setTransferTimeoutMs(timeout_ms);
+        client_->requireXboxTls();
         client_->setResponseLimitBytes(2 * 1024 * 1024);
         auto run = [this, download = std::move(download)] {
             const auto start = lunar::diagnosticMonotonicMs();

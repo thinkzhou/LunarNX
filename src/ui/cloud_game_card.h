@@ -16,6 +16,7 @@ public:
     CloudGameCard(const api::CloudTitle& title, PosterLoader::BatchId poster_batch,
                   Handler on_select, Handler on_focus);
     void updateTitle(const api::CloudTitle& title, PosterLoader::BatchId poster_batch);
+    void releasePoster(bool restore_badge = false);
     void onFocusGained() override;
     void onFocusLost() override;
 

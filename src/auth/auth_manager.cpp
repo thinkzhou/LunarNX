@@ -109,7 +109,9 @@ static bool is_cancelled(const AuthManager::CancelCallback& cancel) {
 // =============================================================================
 // AuthManager
 // =============================================================================
-AuthManager::AuthManager(api::HttpClient& http) : http_(http) {}
+AuthManager::AuthManager(api::HttpClient& http) : http_(http) {
+    http_.requireXboxTls();
+}
 AuthManager::~AuthManager() = default;
 
 void AuthManager::setState(AuthState state, const std::string& info) {

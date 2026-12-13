@@ -4,7 +4,7 @@
 
 namespace {
 
-// One decoder, one serial queue. Bound *all* scratch allocations per call,
+// The loader serializes this decoder. Bound *all* scratch allocations per call,
 // including a PNG's potentially much larger decompressed stream. Charge each
 // allocation in full, even when it replaces an earlier allocation.
 constexpr size_t kAllocationBudget = 12 * 1024 * 1024;

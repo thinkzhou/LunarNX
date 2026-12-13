@@ -79,7 +79,7 @@ CURL_DFLAGS = -DLUNARNX_CURL_FORCE_MBEDTLS=0
 CURL_INCDIRS = -I$(PORTLIBS)/include -I$(PORTLIBS)/include/curl -Ilib/switch/include
 CURL_LIB = -lcurl
 else ifeq ($(CURL_PROVIDER),moonlight)
-CURL_DFLAGS = -DLUNARNX_CURL_FORCE_MBEDTLS=1
+CURL_DFLAGS = -DLUNARNX_CURL_FORCE_MBEDTLS=1 -DLUNARNX_XBOX_CA_BUNDLE=\"romfs:/certs/cacert.pem\"
 CURL_INCDIRS = -Ilib/switch/include -I$(PORTLIBS)/include -I$(PORTLIBS)/include/curl
 CURL_LIB = lib/switch/libcurl.a
 else
@@ -148,6 +148,7 @@ BUILD   ?= build/switch
 TARGET  = $(BUILD)/LunarNX.nro
 ROMFS_STAGE = $(BUILD)/romfs
 ROMFS_STAGE_STAMP = $(BUILD)/romfs.stamp
+XBOX_CA_SHA256 = bb92c6ac31c92f4f553bffd6bf093db02c858c23e111b0b4df9bafa3fdbe00d1
 BOREALIS_RESOURCES = $(shell find $(BOREALIS)/resources -type f 2>/dev/null)
 APP_ROMFS_FILES = $(shell find romfs -type f 2>/dev/null)
 XCLOUD_TITLES_RESOURCE = res/xcloud_titles.json
@@ -231,11 +232,12 @@ $(TARGET): $(BUILD)/LunarNX.elf $(ROMFS_STAGE_STAMP)
 	$(NACP) --create "$(APP_TITLE)" "thinkzhou" $(APP_VERSION) $(BUILD)/nacp.tmp
 	$(ELF2NRO) $< $@ --icon=res/icon.jpg --nacp=$(BUILD)/nacp.tmp --romfsdir=$(ROMFS_STAGE)
 
-$(ROMFS_STAGE_STAMP): $(ROMFS_SHADERS) $(BOREALIS_RESOURCES) $(APP_ROMFS_FILES) $(XCLOUD_TITLES_RESOURCE) $(CHANGELOG_RESOURCE)
+$(ROMFS_STAGE_STAMP): $(ROMFS_SHADERS) $(BOREALIS_RESOURCES) $(APP_ROMFS_FILES) $(XCLOUD_TITLES_RESOURCE) $(CHANGELOG_RESOURCE) romfs/certs/cacert.pem
 	rm -rf $(ROMFS_STAGE)
 	mkdir -p $(ROMFS_STAGE)
 	cp -R lib/borealis/resources/. $(ROMFS_STAGE)/
 	cp -R romfs/. $(ROMFS_STAGE)/
+	printf '%s  %s\n' $(XBOX_CA_SHA256) $(ROMFS_STAGE)/certs/cacert.pem | sha256sum -c -
 	cp $(XCLOUD_TITLES_RESOURCE) $(ROMFS_STAGE)/xcloud_titles.json
 	cp $(CHANGELOG_RESOURCE) $(ROMFS_STAGE)/changelog.json
 	touch $@

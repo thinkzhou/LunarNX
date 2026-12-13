@@ -4,12 +4,15 @@ cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/borealis/core"
-touch "$tmp/borealis.hpp" "$tmp/switch.h" "$tmp/borealis/core/thread.hpp"
+touch "$tmp/borealis.hpp" "$tmp/borealis/core/cache_helper.hpp" "$tmp/switch.h" "$tmp/borealis/core/thread.hpp"
 extra=""
 if [[ $# -gt 0 ]]; then
     git show "$1:src/ui/poster_loader.cpp" > "$tmp/poster_loader.cpp"
     if ! grep -q 'decodePoster(' "$tmp/poster_loader.cpp"; then
         extra="-DBASELINE"
+    fi
+    if ! grep -q 'PosterTextureCache' "$tmp/poster_loader.cpp"; then
+        extra+=" -DSERIAL_POSTERS"
     fi
 fi
 stb="${STB_DIR:-lib/borealis/library/include/borealis/extern/nanovg}"

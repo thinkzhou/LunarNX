@@ -4,11 +4,15 @@
 #include <atomic>
 #include <chrono>
 #include <dirent.h>
+#include <deque>
+#include <set>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iostream>
 #include <thread>
+#include <utility>
+#include <new>
 #include "poster_decode.h"
 
 #ifdef BASELINE
@@ -18,7 +22,11 @@
 #endif
 
 namespace {
-std::function<void()> worker, pending_ui;
+std::deque<std::function<void()>> workers;
+std::function<void()> pending_ui;
+std::set<int> live;
+bool reject_worker = false, throw_sync = false, throw_upload = false;
+int badges = 0;
 std::function<void()> during_get;
 int clients = 0, gets = 0, scans = 0;
 int uploads = 0, decodes = 0;
@@ -32,30 +40,47 @@ std::string fixture(const char* name) {
 std::string bytes, jpeg;
 bool cancelled = false, partial = false, pause_ui = false;
 std::atomic<bool> queued{false};
-DIR* countedOpen(const char* path) { ++scans; return opendir(path); }
+DIR* countedOpen(const char* path) {
+#ifndef SERIAL_POSTERS
+    // The very first SD scan must not sit between decode and UI upload.
+    assert(uploads > 0);
+#endif
+    ++scans;
+    return opendir(path);
+}
 }
 
 int nvgCreateImageRGBA(void*, int width, int height, int, const unsigned char* pixels) {
     assert(ui && width == 240 && height == 360 && pixels);
+    if (std::exchange(throw_upload, false)) throw std::bad_alloc();
     if (upload_failed) return 0;
-    ++uploads;
-    return 2;
+    const int handle = ++uploads + 1;
+    assert(live.insert(handle).second);
+    return handle;
+}
+void nvgDeleteImage(void*, int handle) {
+    assert(live.erase(handle) == 1);
 }
 
 namespace brls {
 struct Application { static void* getNVGContext() { return &uploads; } };
+struct TextureCache {
+    static TextureCache& instance() { static TextureCache cache; return cache; }
+    void removeCache(int handle) { assert(handle == 1); ++badges; }
+};
 struct Image {
     int locks = 0, texture = 1, released = 0;
     bool owns = false;
     void ptrLock() { ++locks; }
     void ptrUnlock() { assert(locks > 0); --locks; }
     int getTexture() const { return texture; }
+    bool getFreeTexture() const { return owns; }
     void setFreeTexture(bool value) { owns = value; }
     void clear() { texture = 0; }
     void innerSetImage(int value) {
-        assert(ui && value > 0);
+        assert(value > 0 && live.count(value));
         if (owns) ++released;
-        ++texture;
+        texture = value;
     }
 #ifdef BASELINE
     void setImageFromMem(const unsigned char* data, int length) {
@@ -69,6 +94,7 @@ struct Image {
 #endif
 };
 void sync(std::function<void()> fn) {
+    if (std::exchange(throw_sync, false)) throw std::bad_alloc();
     if (!pause_ui) {
         ui = true;
         const auto start = std::chrono::steady_clock::now();
@@ -99,8 +125,9 @@ lunar::ui::DecodedPoster measuredDecode(const std::string& data) {
 namespace lunar::platform {
 bool startNetworkWorker(const char*, std::function<void()> fn, size_t) {
     // Deterministic queue boundaries: drain a whole page per worker.
-    assert(!worker);
-    worker = std::move(fn);
+    if (reject_worker) return false;
+    workers.push_back(std::move(fn));
+    assert(workers.size() <= 2);
     return true;
 }
 bool networkWorkersShuttingDown() { return false; }
@@ -145,11 +172,17 @@ int main(int argc, char**) {
     assert(!decodePoster(fixture("bomb")).rgba);
     assert(!decodePoster(bytes.substr(0, 32)).rgba);
     auto& loader = PosterLoader::instance();
-    auto drain = [] { std::exchange(worker, {})(); };
+    auto drain = [] {
+        while (!workers.empty()) {
+            auto fn = std::move(workers.front());
+            workers.pop_front();
+            fn();
+        }
+    };
     const fs::path dir(lunar::get_cover_cache_dir());
     assert(fs::create_directories(dir));
     for (int i = 0; i < 1024; ++i) {
-        const auto path = dir / (std::to_string(i) + ".img");
+        const auto path = dir / (hashPosterUrl(std::to_string(i)) + ".img");
         std::ofstream(path).put('x');
         fs::resize_file(path, 16 * 1024);
     }
@@ -161,7 +194,12 @@ int main(int argc, char**) {
             loader.load(&cards[i], "image-" + std::to_string(12 * n + i), batch);
         }
         drain();
-        for (auto& card : cards) assert(card.locks == 0 && card.owns);
+        for (auto& card : cards) {
+            assert(card.locks == 0 && live.count(card.texture));
+#ifndef SERIAL_POSTERS
+            assert(!card.owns && !card.released);
+#endif
+        }
     };
     const auto start = std::chrono::steady_clock::now();
     for (int i = 0; i < 10; ++i) page(i);
@@ -171,9 +209,13 @@ int main(int argc, char**) {
               << " ui_callback_us=" << ui_time.count()/1000.0 << '\n';
     assert(uploads == 120 && decodes == 120);
     if (argc > 1) return 0;  // benchmark-only mode also runs against the previous implementation
+#ifndef SERIAL_POSTERS
     assert(clients == 10 && scans == 1 && gets == 120);
-    for (auto& card : cards) assert(card.released == 9);
+    assert(badges == 12 && live.size() == 24);
     page(0);
+    for (auto& card : cards) loader.release(&card);
+    loader.trim();
+    assert(live.empty());
     g_memory_cache.clear();
     g_memory_cache_bytes = 0;
     page(0);
@@ -181,27 +223,36 @@ int main(int argc, char**) {
 
     auto batch = loader.beginBatch();
     brls::Image old, skipped, next;
+    reject_worker = true;
+    loader.load(&old, "rejected", batch);
+    assert(!old.locks && workers.empty() && g_running == 0);
+    reject_worker = false;
+    g_serial_until = {};
     loader.load(&old, "old", batch);
+    reject_worker = true;
     loader.load(&skipped, "skipped", batch);
+    assert(workers.size() == 1 && g_running == 1);
+    reject_worker = false;
     during_get = [&] {
         batch = loader.beginBatch();
         loader.load(&next, "next", batch);
     };
     drain();
-    assert(cancelled && old.texture == 1 && skipped.texture == 1 && next.texture == 2);
+    assert(cancelled && old.texture == 1 && skipped.texture == 1 && live.count(next.texture));
+    const auto handle = next.texture;
     assert(old.locks == 0 && skipped.locks == 0 && next.locks == 0);
     assert(!readDiskPoster("old") && !findCachedPosterLocked("old"));
 
     partial = true;
     loader.load(&next, "partial", batch);
     drain();
-    assert(next.locks == 0 && next.texture == 2 && !readDiskPoster("partial"));
+    assert(next.locks == 0 && next.texture == handle && !readDiskPoster("partial"));
     partial = false;
     // Valid PNG signature but incomplete data. Nothing should reach the UI or cache.
     invalid = true;
     loader.load(&next, "corrupt", batch);
     drain();
-    assert(next.locks == 0 && next.texture == 2);
+    assert(next.locks == 0 && next.texture == handle);
     assert(!readDiskPoster("corrupt") && !findCachedPosterLocked("corrupt"));
     invalid = false;
     upload_failed = true;
@@ -209,8 +260,19 @@ int main(int argc, char**) {
     drain();
     assert(old.texture == 1 && !old.owns && old.locks == 0);
     upload_failed = false;
+    throw_sync = true;
+    loader.load(&old, "dispatch-error", batch);
+    drain();
+    assert(!throw_sync && !old.locks && old.texture == 1 && !g_running);
+    throw_upload = true;
+    loader.load(&old, "texture-error", batch);
+    drain();
+    assert(!throw_upload && !old.locks && old.texture == 1 && !g_running);
     // Exercise pruning without physically writing 128 MiB.
-    fs::resize_file(dir / "0.img", kPosterDiskCacheLimit);
+    const auto unrelated = dir / "holiday.img";
+    std::ofstream(unrelated).put('x');
+    fs::last_write_time(unrelated, fs::file_time_type::clock::now() - std::chrono::hours(1));
+    fs::resize_file(dir / (hashPosterUrl("0") + ".img"), kPosterDiskCacheLimit);
     #ifndef BASELINE
     g_disk_cache_bytes = kPosterDiskCacheLimit;
     #endif
@@ -218,6 +280,7 @@ int main(int argc, char**) {
     drain();
     uint64_t bytes = 0;
     for (const auto& e : fs::directory_iterator(dir)) bytes += e.file_size();
+    assert(fs::exists(unrelated));
     assert(scans == 2 && bytes <= kPosterDiskCacheLimit && readDiskPoster("trim"));
 
     // Cancel after decoding, before the queued UI callback gets a turn.
@@ -232,6 +295,7 @@ int main(int argc, char**) {
     std::exchange(pending_ui, {})();
     ui = false;
     delayed.join();
+    assert(!readDiskPoster("queued"));
     assert(uploads == uploads_before_cancel && old.texture == 1);
 
     // No further UI ticks during shutdown. A late sync must be harmless.
@@ -239,9 +303,13 @@ int main(int argc, char**) {
     loader.load(&old, "shutdown", batch);
     std::thread background(drain);
     while (!queued) std::this_thread::yield();
+    for (auto& card : cards) loader.release(&card);
+    loader.release(&next);
     loader.shutdown();
     background.join();
     pending_ui();
     assert(old.locks == 0 && old.texture == 1);
+    assert(live.empty());
+#endif
     std::cout << "poster worker tests passed\n";
 }
