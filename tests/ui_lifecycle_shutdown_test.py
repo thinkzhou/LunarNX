@@ -36,9 +36,10 @@ require(
 )
 
 require(
-    "CloudPageSentinel([this, alive]" in ACTIVITY
+    "brls::sync([this, alive, cancel, updates" in ACTIVITY
+    and "if (cancel->load())" in ACTIVITY
     and "openForText(\n        [this, alive]" in ACTIVITY,
-    "deferred paging and IME callbacks must carry the activity lifetime token",
+    "page metadata and IME callbacks must carry the activity lifetime token",
 )
 
 require(

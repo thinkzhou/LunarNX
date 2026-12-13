@@ -4,6 +4,7 @@
 #include <curl/curl.h>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <mutex>
 
 namespace lunar::api {
@@ -89,7 +90,7 @@ static void log_curl_result(CURL* curl, const char* method, const std::string& u
     double appconnect = 0.0;
     double starttransfer = 0.0;
     double total = 0.0;
-    double downloaded = 0.0;
+    curl_off_t downloaded = 0;
 
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
     curl_easy_getinfo(curl, CURLINFO_OS_ERRNO, &os_errno);
@@ -101,7 +102,7 @@ static void log_curl_result(CURL* curl, const char* method, const std::string& u
     curl_easy_getinfo(curl, CURLINFO_APPCONNECT_TIME, &appconnect);
     curl_easy_getinfo(curl, CURLINFO_STARTTRANSFER_TIME, &starttransfer);
     curl_easy_getinfo(curl, CURLINFO_TOTAL_TIME, &total);
-    curl_easy_getinfo(curl, CURLINFO_SIZE_DOWNLOAD, &downloaded);
+    curl_easy_getinfo(curl, CURLINFO_SIZE_DOWNLOAD_T, &downloaded);
 
     lunar::diagnosticLog(
         "http",
@@ -120,15 +121,23 @@ static void log_curl_result(CURL* curl, const char* method, const std::string& u
         appconnect,
         starttransfer,
         total,
-        downloaded,
+        static_cast<double>(downloaded),
         res == CURLE_OK ? "" : error_text);
 }
 }
 
+struct ResponseSink {
+    std::string& body;
+    size_t limit;
+};
+
 static size_t write_callback(void* contents, size_t size, size_t nmemb, void* userp) {
-    auto* body = static_cast<std::string*>(userp);
-    size_t total = size * nmemb;
-    body->append(static_cast<const char*>(contents), total);
+    auto& sink = *static_cast<ResponseSink*>(userp);
+    // Check before appending, including chunked and decompressed responses.
+    // Returning a short count aborts the transfer with CURLE_WRITE_ERROR.
+    if (size && nmemb > (sink.limit - sink.body.size()) / size) return 0;
+    const size_t total = size * nmemb;
+    sink.body.append(static_cast<const char*>(contents), total);
     return total;
 }
 
@@ -180,8 +189,8 @@ static HttpResponse cancelledResponse(const char* method,
 }
 
 static void apply_common_options(CURL* curl, const std::string& url, struct curl_slist* hlist,
-                                 std::string* body, std::map<std::string, std::string>* headers,
-                                 HttpClient::CancelCallback* cancel, char* error_buffer) {
+                                 ResponseSink* body, std::map<std::string, std::string>* headers,
+                                 HttpClient::CancelCallback* cancel, char* error_buffer, long timeout_ms) {
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
     curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, error_buffer);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
@@ -193,6 +202,8 @@ static void apply_common_options(CURL* curl, const std::string& url, struct curl
     constexpr long connect_timeout_seconds = timeout_seconds < 10L ? timeout_seconds : 10L;
     curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, static_cast<long>(LUNARNX_CURL_TIMEOUT_MS));
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, timeout_seconds);
+    if (timeout_ms > 0 && (LUNARNX_CURL_TIMEOUT_MS <= 0 || timeout_ms < LUNARNX_CURL_TIMEOUT_MS))
+        curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, timeout_ms);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, connect_timeout_seconds * 1000L);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, connect_timeout_seconds);
     // Abort if the transfer stalls (common on /v2/titles at ~1MB under bad routes).
@@ -210,8 +221,6 @@ static void apply_common_options(CURL* curl, const std::string& url, struct curl
 #if defined(__SWITCH__)
     curl_easy_setopt(curl, CURLOPT_BUFFERSIZE, 16384L);
 #endif
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, LUNARNX_CURL_VERIFY_SSL ? 1L : 0L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, LUNARNX_CURL_VERIFY_SSL ? 2L : 0L);
 #if defined(__SWITCH__) && LUNARNX_CURL_VERBOSE
     curl_easy_setopt(curl, CURLOPT_VERBOSE, 1L);
     curl_easy_setopt(curl, CURLOPT_DEBUGFUNCTION, curl_debug_callback);
@@ -223,6 +232,66 @@ static void apply_common_options(CURL* curl, const std::string& url, struct curl
     }
 }
 
+#ifdef LUNARNX_XBOX_CA_BUNDLE
+// RomFS is read-only. Share one immutable buffer across all easy handles.
+// CAINFO_BLOB works even if mbedTLS was built without filesystem support.
+static const std::string& xbox_ca_bundle() {
+    static const std::string pem = []() -> std::string {
+        std::unique_ptr<FILE, int (*)(FILE*)> file(
+            std::fopen(LUNARNX_XBOX_CA_BUNDLE, "rb"), &std::fclose);
+        if (!file || std::fseek(file.get(), 0, SEEK_END) != 0) return {};
+        const long length = std::ftell(file.get());
+        if (length <= 0 || length > 512 * 1024 || std::fseek(file.get(), 0, SEEK_SET) != 0)
+            return {};
+        std::string data(static_cast<size_t>(length), '\0');
+        if (std::fread(data.data(), 1, data.size(), file.get()) != data.size()) return {};
+        return data;
+    }();
+    return pem;
+}
+#endif
+
+// Reapply after every curl_easy_reset and never start a transfer if a security
+// option failed. Explicit HTTP endpoints remain usable for local servers.
+static CURLcode perform_request(CURL* curl, const std::string& url, bool xbox_tls) {
+    const bool verify = xbox_tls || LUNARNX_CURL_VERIFY_SSL;
+    CURLcode rc = curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, verify ? 1L : 0L);
+    if (rc != CURLE_OK) return rc;
+    rc = curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, verify ? 2L : 0L);
+    if (rc != CURLE_OK) return rc;
+    if (!xbox_tls) return curl_easy_perform(curl);
+
+    const bool https = curl_strnequal(url.c_str(), "https://", 8);
+    if (!https && !curl_strnequal(url.c_str(), "http://", 7))
+        return CURLE_UNSUPPORTED_PROTOCOL;
+// A devkitPro build may pick up the newer bundled headers before those
+// belonging to its older system libcurl. Use its supported numeric options.
+#if LIBCURL_VERSION_NUM >= 0x075500 && (!defined(__SWITCH__) || LUNARNX_CURL_FORCE_MBEDTLS)
+    const char* protocol = https ? "https" : "http";
+    rc = curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, protocol);
+    if (rc != CURLE_OK) return rc;
+    rc = curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, protocol);
+#else
+    const long protocol = https ? CURLPROTO_HTTPS : CURLPROTO_HTTP;
+    rc = curl_easy_setopt(curl, CURLOPT_PROTOCOLS, protocol);
+    if (rc != CURLE_OK) return rc;
+    rc = curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS, protocol);
+#endif
+    if (rc != CURLE_OK) return rc;
+#ifdef LUNARNX_XBOX_CA_BUNDLE
+    if (https) {
+        const auto& pem = xbox_ca_bundle();
+        if (pem.empty()) return CURLE_SSL_CACERT_BADFILE;
+        curl_blob roots{const_cast<char*>(pem.data()), pem.size(), CURL_BLOB_NOCOPY};
+        rc = curl_easy_setopt(curl, CURLOPT_CAPATH, nullptr);
+        if (rc != CURLE_OK) return rc;
+        rc = curl_easy_setopt(curl, CURLOPT_CAINFO_BLOB, &roots);
+        if (rc != CURLE_OK) return rc;
+    }
+#endif
+    return curl_easy_perform(curl);
+}
+
 HttpClient::HttpClient() {
     std::call_once(curl_init_once, []() {
 #if LUNARNX_CURL_FORCE_MBEDTLS && LIBCURL_VERSION_NUM >= 0x075600
@@ -230,7 +299,7 @@ HttpClient::HttpClient() {
 #endif
         curl_global_init(CURL_GLOBAL_DEFAULT);
         lunar::diagnosticLog("http",
-                             "curl init: %s provider=%s force_mbedtls=%d verify_ssl=%d verbose=%d timeout_ms=%d",
+                             "curl init: %s provider=%s force_mbedtls=%d default_verify_ssl=%d verbose=%d timeout_ms=%d",
                              curl_version(), LUNARNX_CURL_PROVIDER,
                              LUNARNX_CURL_FORCE_MBEDTLS, LUNARNX_CURL_VERIFY_SSL,
                              LUNARNX_CURL_VERBOSE, LUNARNX_CURL_TIMEOUT_MS);
@@ -285,9 +354,10 @@ HttpResponse HttpClient::getImpl(const std::string& url,
     }
     curl_easy_reset(curl);
     lunar::diagnosticLog("http", "GET %s begin", diagnostic_url.c_str());
-    apply_common_options(curl, url, hlist, &body_buf_, &resp_headers_, &cancel, error_buffer);
+    ResponseSink sink{body_buf_, response_limit_};
+    apply_common_options(curl, url, hlist, &sink, &resp_headers_, &cancel, error_buffer, timeout_ms_);
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = perform_request(curl, url, xbox_tls_);
     const char* error_text = curl_error_text(res, error_buffer);
     log_curl_result(curl, "GET", diagnostic_url, res, error_text);
     curl_slist_free_all(hlist);
@@ -338,11 +408,12 @@ HttpResponse HttpClient::post(const std::string& url,
     }
     curl_easy_reset(curl);
     lunar::diagnosticLog("http", "POST %s begin body_len=%zu", url.c_str(), body.size());
-    apply_common_options(curl, url, hlist, &body_buf_, &resp_headers_, &cancel, error_buffer);
+    ResponseSink sink{body_buf_, response_limit_};
+    apply_common_options(curl, url, hlist, &sink, &resp_headers_, &cancel, error_buffer, timeout_ms_);
     curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body.c_str());
     curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(body.size()));
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = perform_request(curl, url, xbox_tls_);
     const char* error_text = curl_error_text(res, error_buffer);
     log_curl_result(curl, "POST", url, res, error_text);
     curl_slist_free_all(hlist);
@@ -392,10 +463,11 @@ HttpResponse HttpClient::del(const std::string& url,
     }
     curl_easy_reset(curl);
     lunar::diagnosticLog("http", "DELETE %s begin", url.c_str());
-    apply_common_options(curl, url, hlist, &body_buf_, &resp_headers_, &cancel, error_buffer);
+    ResponseSink sink{body_buf_, response_limit_};
+    apply_common_options(curl, url, hlist, &sink, &resp_headers_, &cancel, error_buffer, timeout_ms_);
     curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, "DELETE");
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = perform_request(curl, url, xbox_tls_);
     const char* error_text = curl_error_text(res, error_buffer);
     log_curl_result(curl, "DELETE", url, res, error_text);
     curl_slist_free_all(hlist);

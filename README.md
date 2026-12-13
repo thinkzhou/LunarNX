@@ -92,6 +92,10 @@ LunarNX opens with a platform selector. Choose Xbox or PlayStation.
 4. Choose a quality profile in Settings.
 5. Select **Play**, **Connect**, or **Wake & connect**.
 
+In the Xbox cloud library, **L / R** switch tabs and **ZL / ZR** turn pages.
+**Y** searches the loaded catalog across tabs. **B** clears the search and returns
+to the prior page. **X** refreshes the library. Select a title with **A** to play.
+
 ### PlayStation
 
 For local play:
